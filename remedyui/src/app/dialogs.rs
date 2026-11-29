@@ -14,7 +14,7 @@ const PROFILE: &str = "https://github.com/AhmiDarrow";
 const REPOSITORY: &str = "https://github.com/AhmiDarrow/RemedyPDF";
 const RELEASES: &str = "https://github.com/AhmiDarrow/RemedyPDF/releases";
 const PATREON: &str = "https://www.patreon.com/cw/AhmiDarrow";
-const MARK: &[u8] = include_bytes!("../../../resources/logo_ui.png");
+const MARK: &[u8] = include_bytes!("../../../resources/icon.png");
 
 pub fn problem(shell: &Handle, message: String) {
     w::dialog(
