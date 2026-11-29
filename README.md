@@ -84,7 +84,7 @@ RemedyPDF checks for updates and installs only files signed with its update key.
 
 ## Development
 
-RemedyPDF 2.0 and later is the Rust app in `remedyui/`. RemedyUI is not public yet, so building needs a checkout of it at the path in `remedyui/Cargo.toml`, and PDFium from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) in `remedyui/pdfium/`.
+RemedyPDF 2.0 and later is the Rust app in `remedyui/`. Cargo fetches the pinned RemedyUI release from GitHub. Put PDFium from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) in `remedyui/pdfium/` before building.
 
 ```bash
 cd remedyui

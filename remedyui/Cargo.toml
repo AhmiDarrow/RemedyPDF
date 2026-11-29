@@ -1,6 +1,6 @@
 [package]
 name = "remedypdf"
-version = "2.0.0"
+version = "2.0.1"
 description = "RemedyPDF on RemedyUI"
 edition = "2024"
 license = "MIT"
@@ -32,14 +32,14 @@ html5ever = "0.40"
 markup5ever_rcdom = "0.40.1"
 percent-encoding = "2"
 roxmltree = "0.21"
-# RemedyUI (sibling checkout). The three below the facade are what reflowed pages are laid
+# RemedyUI is pinned to the same release in every dependency. The three below the facade are what reflowed pages are laid
 # out and drawn with, off screen.
-remedy-ui-engine = { path = "../../Projects/RemedyUI/crates/remedy-ui-engine", features = ["paint", "render-cpu"] }
-remedy-ui-text = { path = "../../Projects/RemedyUI/crates/remedy-ui-text", features = ["system-fonts"] }
-remedy-ui-fonts = { path = "../../Projects/RemedyUI/crates/remedy-ui-fonts" }
+remedy-ui-engine = { git = "https://github.com/AhmiDarrow/RemedyUI", tag = "v1.3.1", features = ["paint", "render-cpu"] }
+remedy-ui-text = { git = "https://github.com/AhmiDarrow/RemedyUI", tag = "v1.3.1", features = ["system-fonts"] }
+remedy-ui-fonts = { git = "https://github.com/AhmiDarrow/RemedyUI", tag = "v1.3.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-remedy-ui = { path = "../../Projects/RemedyUI/crates/remedy-ui", features = ["pages", "update"] }
+remedy-ui = { git = "https://github.com/AhmiDarrow/RemedyUI", tag = "v1.3.1", features = ["pages", "update"] }
 getrandom = "0.3"
 tempfile = "3"
 
@@ -48,7 +48,7 @@ sha2 = "0.11"
 
 [dev-dependencies]
 tempfile = "3"
-remedy-ui = { path = "../../Projects/RemedyUI/crates/remedy-ui", features = ["pages", "update", "headless"] }
+remedy-ui = { git = "https://github.com/AhmiDarrow/RemedyUI", tag = "v1.3.1", features = ["pages", "update", "headless"] }
 
 [patch.crates-io]
 # Patched: reads an /Encrypt dictionary written directly in the trailer (see vendor/lopdf/PATCH.md).

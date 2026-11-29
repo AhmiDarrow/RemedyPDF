@@ -2,6 +2,10 @@
 
 All notable changes to RemedyPDF are documented in this file.
 
+## [2.0.1] - 2026-11-29
+
+- Updated to RemedyUI 1.3.1.
+
 ## [2.0.0] - 2026-11-26
 
 RemedyPDF is now a native app for Windows, Linux and Android.
