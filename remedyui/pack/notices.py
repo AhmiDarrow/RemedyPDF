@@ -37,7 +37,10 @@ def main():
     parts = ["RemedyPDF includes the following open-source software.",
              "PDFium's licences are in the pdfium-licenses folder.", ""]
     bare = []
-    for p in packages():
+    resolved_packages = packages()
+    ui_package = next(p for p in resolved_packages if p['name'] == 'remedy-ui')
+    engine_root = pathlib.Path(ui_package['manifest_path']).parents[2]
+    for p in resolved_packages:
         folder = pathlib.Path(p["manifest_path"]).parent
         texts = sorted(f for f in folder.iterdir()
                        if f.is_file() and f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")))
@@ -55,7 +58,7 @@ def main():
         parts.append("")
     parts += ["=" * 78, "Standard texts, for the packages above that ship no licence file of their own.", ""]
     for name, source in (("MIT", "LICENSE-MIT"), ("Apache-2.0", "LICENSE-APACHE")):
-        parts += [f"--- {name}", (ROOT.parent.parent / "Projects" / "RemedyUI" / source).read_text(encoding="utf-8").strip(), ""]
+        parts += [f"--- {name}", (engine_root / source).read_text(encoding="utf-8").strip(), ""]
     (OUT / "THIRD-PARTY-NOTICES.txt").write_text("\n".join(parts), encoding="utf-8")
     pdfium = OUT / "pdfium-licenses"
     shutil.copytree(ROOT / "pdfium" / "licenses", pdfium)
