@@ -2,6 +2,12 @@
 
 All notable changes to RemedyPDF are documented in this file.
 
+## [2.0.2] - 2026-12-03
+
+- Keep unsaved edits when another document finishes opening and ignore superseded open requests.
+- Keep a recovery note available when its document fails to open or its password prompt is canceled.
+- Share an in-flight update check and prevent duplicate downloads.
+
 ## [2.0.1] - 2026-11-29
 
 - Updated to RemedyUI 1.3.1.

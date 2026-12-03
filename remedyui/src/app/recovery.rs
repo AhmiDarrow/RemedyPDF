@@ -24,12 +24,9 @@ fn note_file(data: &Path) -> PathBuf {
     data.join("resume.json")
 }
 
-/// The note left by the last run, read once.
-pub fn take(data: &Path) -> Option<Note> {
-    let file = note_file(data);
-    let text = std::fs::read_to_string(&file).ok()?;
-    // Read once, whatever it holds.
-    let _ = std::fs::remove_file(&file);
+/// Reads the note without consuming it while its document is still being opened.
+pub fn read(data: &Path) -> Option<Note> {
+    let text = std::fs::read_to_string(note_file(data)).ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -47,6 +44,9 @@ fn copy_of(data: &Path, path: &Path) -> PathBuf {
 
 /// Writes down what is open now. `updated` is the version an update is about to install.
 pub fn note(shell: &Handle, updated: Option<&str>) {
+    if shell.recovering.get() {
+        return;
+    }
     let Some(data) = shell.app.data_dir() else {
         return;
     };
@@ -90,18 +90,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_note_is_read_once() {
+    fn a_note_remains_until_forgotten() {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(
             note_file(folder.path()),
             r#"{"path":"a.pdf","page":4,"updated":"2.0.1"}"#,
         )
         .unwrap();
-        let note = take(folder.path()).unwrap();
+        let note = read(folder.path()).unwrap();
         assert_eq!(
             (note.page, note.updated.as_deref(), note.unsaved),
             (4, Some("2.0.1"), false)
         );
-        assert!(take(folder.path()).is_none());
+        assert!(read(folder.path()).is_some());
+        forget(folder.path());
+        assert!(read(folder.path()).is_none());
     }
 }

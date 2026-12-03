@@ -93,6 +93,12 @@ struct Open {
     writable: bool,
 }
 
+struct OpenRequest {
+    id: u64,
+    path: PathBuf,
+    resume: Option<recovery::Note>,
+}
+
 pub struct Shell {
     app: App,
     window: Window,
@@ -111,6 +117,9 @@ pub struct Shell {
     full: Signal<bool>,
     finding: Signal<bool>,
     busy: Signal<bool>,
+    loading: Signal<bool>,
+    open_request: Cell<u64>,
+    recovering: Cell<bool>,
     /// A passing message that takes the status line's place.
     message: Signal<Option<String>>,
     said: Cell<u64>,
@@ -118,13 +127,11 @@ pub struct Shell {
     update: Signal<UpdateState>,
     auto_update: Signal<bool>,
     update_failures: Cell<u32>,
+    update_checking: Cell<bool>,
+    update_check_visible: Cell<bool>,
     /// The newer release found, and its verified download once there is one.
     release: RefCell<Option<Release>>,
     downloaded: RefCell<Option<PathBuf>>,
-    /// The page to show once the document being opened is up.
-    resume_page: Cell<Option<usize>>,
-    /// The document being opened holds unsaved changes brought back from a recovery copy.
-    resume_unsaved: Cell<bool>,
     /// Where the pages go.
     stage: RefCell<Option<El>>,
     /// The find field, while the bar is up.
@@ -227,23 +234,59 @@ impl Shell {
     }
 
     pub fn open_path(self: &Rc<Self>, path: PathBuf) {
-        self.keeping_changes("Save before opening another document?", move |shell| {
-            shell.load(path.clone(), None, 0);
+        if !self.busy.get_untracked().unwrap_or(false) {
+            self.begin_load(path, None);
+        }
+    }
+
+    fn cancel_load(&self) {
+        self.open_request
+            .set(self.open_request.get().wrapping_add(1));
+        self.loading.set(false);
+    }
+
+    fn begin_load(self: &Rc<Self>, path: PathBuf, resume: Option<recovery::Note>) {
+        self.cancel_load();
+        let request = Rc::new(OpenRequest {
+            id: self.open_request.get(),
+            path,
+            resume,
         });
+        self.load(request, None, 0);
     }
 
     /// Reads the file off the UI thread. A failure leaves the current document as it was.
-    fn load(self: &Rc<Self>, path: PathBuf, password: Option<String>, tries: u32) {
-        self.busy.set(true);
+    fn load(self: &Rc<Self>, request: Rc<OpenRequest>, password: Option<String>, tries: u32) {
+        if request.id != self.open_request.get() {
+            return;
+        }
+        self.loading.set(true);
         let shell = self.clone();
-        let from = path.clone();
+        let from = request.path.clone();
         self.app.background(
             move || Document::open(&from, password.as_deref()),
             move |result| {
-                shell.busy.set(false);
+                if request.id != shell.open_request.get() {
+                    return;
+                }
+                shell.loading.set(false);
                 match result {
-                    Ok(document) => shell.show(document, path),
-                    Err(Error::Password) if tries < 3 => dialogs::password(&shell, path, tries),
+                    Ok(document) => {
+                        let document = Rc::new(document);
+                        shell.keeping_changes(
+                            "Save before opening another document?",
+                            move |shell| {
+                                if request.id == shell.open_request.get() {
+                                    shell.show(document.clone(), &request);
+                                }
+                            },
+                        );
+                    }
+                    Err(Error::Password) if tries < 3 => {
+                        dialogs::password(&shell, tries, move |shell, password| {
+                            shell.load(request.clone(), Some(password), tries + 1);
+                        });
+                    }
                     Err(e) => {
                         let why = match e {
                             Error::Password => "a password is required".to_owned(),
@@ -252,7 +295,7 @@ impl Shell {
                         };
                         dialogs::problem(
                             &shell,
-                            format!("Could not open {}:\n{why}", file_name(&path)),
+                            format!("Could not open {}:\n{why}", file_name(&request.path)),
                         );
                     }
                 }
@@ -264,7 +307,8 @@ impl Shell {
         clippy::field_reassign_with_default,
         reason = "PageInput is non-exhaustive: it cannot be written out"
     )]
-    fn show(self: &Rc<Self>, document: Document, path: PathBuf) {
+    fn show(self: &Rc<Self>, document: Rc<Document>, request: &OpenRequest) {
+        let path = &request.path;
         let view = PageView::new(document.pages());
         view.set_page_mode(PageMode::Paged);
         view.set_zoom_range(ZOOM_RANGE.0, ZOOM_RANGE.1);
@@ -325,7 +369,7 @@ impl Shell {
                 }
             }
         });
-        let label = file_name(&path);
+        let label = file_name(path);
         if let Some(stage) = self.stage.borrow().as_ref() {
             stage.clear();
             let pages = page_view(&self.ui, &view, label);
@@ -334,31 +378,39 @@ impl Shell {
             self.ui
                 .after(std::time::Duration::ZERO, move || pages.focus());
         }
-        if let Some(page) = self.resume_page.take() {
-            view.go_to_page(page.min(view.page_count().saturating_sub(1)));
+        let unsaved = request.resume.as_ref().is_some_and(|note| note.unsaved);
+        if let Some(note) = &request.resume {
+            view.go_to_page(note.page.min(view.page_count().saturating_sub(1)));
         }
-        let writable = !cfg!(target_os = "android");
         *self.open.borrow_mut() = Some(Open {
-            document: Rc::new(document),
+            document,
             view,
-            path,
-            writable,
+            path: path.clone(),
+            writable: !unsaved && !cfg!(target_os = "android"),
         });
-        let unsaved = self.resume_unsaved.take();
-        if unsaved && let Some(open) = self.open.borrow_mut().as_mut() {
-            open.writable = false;
-        }
         self.dirty.set(unsaved);
+        if unsaved {
+            self.recovering.set(false);
+            if let Some(data) = self.app.data_dir() {
+                recovery::forget(&data);
+            }
+            self.say("Your unsaved changes were recovered. Save to keep them.");
+        }
         self.finding.set(false);
         self.recolor();
         self.changed.update(|n| *n += 1);
     }
 
     pub fn close_document(self: &Rc<Self>) {
+        if self.busy.get_untracked().unwrap_or(false) {
+            return;
+        }
         if self.current().is_none() {
+            self.cancel_load();
             return;
         }
         self.keeping_changes("Save before closing the document?", |shell| {
+            shell.cancel_load();
             *shell.open.borrow_mut() = None;
             shell.dirty.set(false);
             shell.finding.set(false);
@@ -431,6 +483,12 @@ impl Shell {
 
     fn write(self: &Rc<Self>, path: PathBuf, then: impl FnOnce(&Handle) + 'static) {
         let Some(open) = self.current() else { return };
+        if self.busy.get_untracked().unwrap_or(false)
+            || (self.loading.get_untracked().unwrap_or(false)
+                && matches!(*open.document, Document::Fixed(_)))
+        {
+            return;
+        }
         let done = move |shell: &Handle, path: PathBuf, result: Result<(), Error>| match result {
             Ok(()) => {
                 if let Some(open) = shell.open.borrow_mut().as_mut() {
@@ -1350,8 +1408,8 @@ fn footer(shell: &Handle) -> El {
         status.message.get().unwrap_or_else(|| status.summary())
     })
     .variant("muted");
-    let busy = shell.busy;
-    let working = remedy_ui::view::show(ui, move || busy.get(), {
+    let (busy, loading) = (shell.busy, shell.loading);
+    let working = remedy_ui::view::show(ui, move || busy.get() || loading.get(), {
         let ui = ui.clone();
         move || w::spinner(&ui, "Working…")
     });
@@ -1394,8 +1452,11 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
         update_failures: Cell::new(0),
         release: RefCell::new(None),
         downloaded: RefCell::new(None),
-        resume_page: Cell::new(None),
-        resume_unsaved: Cell::new(false),
+        loading: Signal::new(false),
+        open_request: Cell::new(0),
+        recovering: Cell::new(false),
+        update_checking: Cell::new(false),
+        update_check_visible: Cell::new(false),
         stage: RefCell::new(None),
         find_field: RefCell::new(None),
     });
@@ -1475,10 +1536,10 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
     // What was last applied to the window and the pages, for Book and Reader mode.
     let applied = Cell::new((shell.book.get_untracked().unwrap_or(false), false));
     let book = shell.book;
-    let (dirty, busy) = (shell.dirty, shell.busy);
+    let (dirty, busy, loading) = (shell.dirty, shell.busy, shell.loading);
     let waiting = Rc::downgrade(&shell);
     let root = root.bind(move || {
-        if !dirty.get() && !busy.get() {
+        if !dirty.get() && !busy.get() && !loading.get() {
             let weak = waiting.clone();
             if let Some(shell) = waiting.upgrade() {
                 shell.ui.after(std::time::Duration::ZERO, move || {
@@ -1530,8 +1591,10 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
     });
 
     let mut first = first;
-    let mut recovered = false;
-    if let Some(note) = app.data_dir().and_then(|data| recovery::take(&data)) {
+    let mut resume = None;
+    if let Some(data) = app.data_dir()
+        && let Some(note) = recovery::read(&data)
+    {
         let updated = note
             .updated
             .as_deref()
@@ -1541,12 +1604,14 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
             if updated {
                 shell.say(format!("Updated to v{VERSION}"));
             }
-            if let Some(path) = note.path.filter(|p| p.is_file()) {
-                shell.resume_page.set(Some(note.page));
-                recovered = note.unsaved;
-                shell.resume_unsaved.set(note.unsaved);
-                first = Some(path);
+            if let Some(path) = note.path.as_ref().filter(|p| p.is_file()) {
+                first = Some(path.clone());
+                shell.recovering.set(note.unsaved);
+                resume = Some(note);
             }
+        }
+        if !shell.recovering.get() {
+            recovery::forget(&data);
         }
     }
     // Phones end apps out of sight without a word; this is the last moment to keep things.
@@ -1557,19 +1622,19 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
                 recovery::note(&shell, None);
             }
         });
-        let handle = app.clone();
+        let weak = Rc::downgrade(&shell);
         app.on_return(move || {
-            if let Some(data) = handle.data_dir() {
-                // Back without having been ended: the note is not needed.
+            if let Some(shell) = weak.upgrade()
+                && !shell.recovering.get()
+                && let Some(data) = shell.app.data_dir()
+            {
+                // Back without having been ended: this run still owns its edits.
                 recovery::forget(&data);
             }
         });
     }
-    if recovered {
-        shell.say("Your unsaved changes were recovered. Save to keep them.");
-    }
     if let Some(path) = first {
-        shell.load(path, None, 0);
+        shell.begin_load(path, resume);
     }
     shell
 }

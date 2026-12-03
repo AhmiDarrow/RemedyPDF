@@ -6,7 +6,6 @@ use remedy_ui::view::Space;
 use remedy_ui::widgets::{self as w, DialogButton, Modal};
 use remedy_ui::{El, Ui};
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -114,22 +113,14 @@ pub fn prompt(
     ask(shell, title, label.to_owned(), field, done);
 }
 
-pub fn password(shell: &Handle, path: PathBuf, tries: u32) {
+pub fn password(shell: &Handle, tries: u32, done: impl Fn(&Handle, String) + 'static) {
     let message = if tries == 0 {
         "This file is password-protected."
     } else {
         "Incorrect password — try again."
     };
     let field = w::secret_input(&shell.ui, "Password");
-    ask(
-        shell,
-        NAME.into(),
-        message.into(),
-        field,
-        move |shell, password| {
-            shell.load(path.clone(), Some(password), tries + 1);
-        },
-    );
+    ask(shell, NAME.into(), message.into(), field, done);
 }
 
 fn link(ui: &Ui, shell: &Handle, label: &str, url: &'static str) -> El {

@@ -538,3 +538,36 @@ fn leaving_keeps_unsaved_changes_for_the_next_start() {
     let d = Driver::with_data(&data);
     assert!(d.status().starts_with("Ready"), "{}", d.status());
 }
+
+#[test]
+fn canceling_recovery_does_not_change_another_document() {
+    let folder = tempfile::tempdir().unwrap();
+    let data = folder.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let locked = folder.path().join("Locked recovery.pdf");
+    let protected = secure::protect(&pdf(), "open sesame", lopdf::Permissions::all()).unwrap();
+    std::fs::write(&locked, protected).unwrap();
+    let note = data.join("resume.json");
+    std::fs::write(
+        &note,
+        serde_json::to_vec(&serde_json::json!({
+            "path": locked,
+            "page": 2,
+            "unsaved": true,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut d = Driver::with_data(&data);
+    d.wait("the recovery password prompt", |d| {
+        d.shows("This file is password-protected.")
+    });
+    d.press("Cancel");
+    let other = folder.path().join("Other.pdf");
+    std::fs::write(&other, pdf()).unwrap();
+    d.open(&other, 3);
+    assert!(d.status().contains("Page 1/3"), "{}", d.status());
+    assert!(!d.shell.has_changes());
+    assert!(note.is_file());
+}

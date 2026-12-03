@@ -110,15 +110,33 @@ fn check(shell: &Handle, by_hand: bool) {
         }
         return;
     }
-    // An automatic check says nothing until it finds something.
+    // A manual request can show the result of an already running automatic check.
     if by_hand {
+        shell.update_check_visible.set(true);
         shell.update.set(UpdateState::Checking);
+    }
+    if shell.update_checking.replace(true) {
+        if !by_hand {
+            schedule(shell, EVERY);
+        }
+        return;
     }
     let done = shell.clone();
     shell.app.background(
         || up::check(&config()),
         move |found| {
             let shell = done;
+            shell.update_checking.set(false);
+            let visible = shell.update_check_visible.replace(false);
+            if matches!(
+                shell.update.get_untracked(),
+                Ok(UpdateState::Downloading(_) | UpdateState::Ready)
+            ) {
+                if !by_hand {
+                    schedule(&shell, EVERY);
+                }
+                return;
+            }
             let failures = match found {
                 Ok(Some(release)) => {
                     *shell.release.borrow_mut() = Some(release.clone());
@@ -130,18 +148,18 @@ fn check(shell: &Handle, by_hand: bool) {
                     0
                 }
                 Ok(None) => {
-                    shell.update.set(if by_hand {
+                    shell.update.set(if visible {
                         UpdateState::UpToDate
                     } else {
                         UpdateState::Idle
                     });
-                    if by_hand {
+                    if visible {
                         dismiss_later(&shell);
                     }
                     0
                 }
                 Err(e) => {
-                    shell.update.set(if by_hand {
+                    shell.update.set(if visible {
                         UpdateState::Failed(e.to_string())
                     } else {
                         UpdateState::Idle
@@ -203,6 +221,12 @@ fn offer_apk(file: &Path) -> Result<remedy_ui::android::ApkInstall, String> {
 
 /// Downloads and verifies the release found, then installs it as soon as nothing is unsaved.
 pub fn download(shell: &Handle) {
+    if matches!(
+        shell.update.get_untracked(),
+        Ok(UpdateState::Downloading(_) | UpdateState::Ready)
+    ) {
+        return;
+    }
     let Some(release) = shell.release.borrow().clone() else {
         return;
     };
@@ -244,6 +268,7 @@ pub fn install_when_safe(shell: &Handle) {
     if !matches!(shell.update.get_untracked(), Ok(UpdateState::Ready))
         || shell.has_changes()
         || shell.busy.get_untracked().unwrap_or(false)
+        || shell.loading.get_untracked().unwrap_or(false)
     {
         return;
     }
