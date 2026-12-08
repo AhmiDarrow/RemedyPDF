@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds the Linux package from clean clones of the committed app and engine, inside WSL.
-#   wsl -d Ubuntu-24.04 -- bash pack/build-linux.sh <engine branch>
+#   wsl -d Ubuntu-24.04 -- bash pack/build-linux.sh
+# The packager is built from the RemedyUI commit Cargo.toml pins.
 # Needs cargo, zig and cargo-zigbuild, and the PDFium folder (not in git) beside this script.
 # The result is copied to target/remedy/dist-linux/ on the Windows side; sign it there.
 set -euo pipefail
@@ -8,11 +9,12 @@ source ~/.cargo/env 2>/dev/null || true
 export PATH="$HOME/.cargo/bin:$HOME/.local/zig-0.16.0:$PATH"
 app="$(cd "$(dirname "$0")/.." && pwd)"
 users="$(cd "$app/../.." && pwd)"
-engine_branch="${1:-main}"
+engine_rev="$(grep -m1 -o 'rev = "[0-9a-f]*"' "$app/Cargo.toml" | cut -d'"' -f2)"
 work="$HOME/remedypdf-build"
 rm -rf "$work/RemedyPDF" "$work/Projects/RemedyUI"
 mkdir -p "$work/Projects"
-git clone -q --depth 1 --branch "$engine_branch" "file://$users/Projects/RemedyUI" "$work/Projects/RemedyUI"
+git clone -q "file://$users/Projects/RemedyUI" "$work/Projects/RemedyUI"
+git -C "$work/Projects/RemedyUI" checkout -q "$engine_rev"
 git clone -q --depth 1 --branch "$(git -C "$app" rev-parse --abbrev-ref HEAD)" "file://$(dirname "$app")" "$work/RemedyPDF"
 cp -r "$app/pdfium" "$work/RemedyPDF/remedyui/pdfium"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"

@@ -68,7 +68,9 @@ pub fn note(shell: &Handle, updated: Option<&str>) {
         let written = copy
             .parent()
             .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
-            && file.save(&copy).is_ok();
+            && file
+                .save(&copy, &open.view.annotations().get_untracked().unwrap_or_default())
+                .is_ok();
         if written {
             note.path = Some(copy);
             note.unsaved = true;

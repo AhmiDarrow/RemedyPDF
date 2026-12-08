@@ -236,6 +236,7 @@ const SHORTCUTS: [(&str, &[&str]); 4] = [
         "View",
         &[
             "Ctrl+B — Book mode (both sides)",
+            "F4 — page thumbnails",
             "Ctrl+R / Ctrl+Shift+R — rotate view right / left",
             "Ctrl+1 / 2 / 3 — fit width / page / height",
             "F11 — full screen",
@@ -254,6 +255,13 @@ const SHORTCUTS: [(&str, &[&str]); 4] = [
         &[
             "Double-click a page (desktop) or hold it (touch) — add text there",
             "Ctrl+T — add text",
+            "Ctrl+Shift+P — place a picture",
+            "Ctrl+E — edit tools: highlight, underline, strike, draw, notes, text, shapes",
+            "Select text, then a mark tool — marks the selected text",
+            "Ctrl+Z / Ctrl+Y — undo / redo",
+            "Delete — delete the selected mark; Enter — its comment or text",
+            "Arrows — nudge the selected mark (Shift: 10 points)",
+            "Esc — back to the Select tool",
             "Ctrl+O / Ctrl+S — open / save",
         ],
     ),

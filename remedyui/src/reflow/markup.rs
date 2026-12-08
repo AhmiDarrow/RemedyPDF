@@ -603,7 +603,10 @@ impl Reader<'_, '_> {
                     .or_else(|| attribute(attributes, "recindex").map(|r| format!("recindex:{r}")));
                 if let Some(data) = source.and_then(|s| picture_data(&s, self.fetch)) {
                     self.flush();
-                    let width = attribute(attributes, "width").and_then(|w| length(w, look.size));
+                    let width = attribute(attributes, "width")
+                        .filter(|w| !w.trim_end().ends_with('%'))
+                        .and_then(|w| length(w, look.size))
+                        .filter(|w| *w > 0.0);
                     self.blocks.push(Block::Picture {
                         data,
                         width,
@@ -790,6 +793,8 @@ fn within(base: &str, reference: &str) -> Option<String> {
 /// An HTML file. Pictures and stylesheets may come from its folder and below, nowhere else.
 pub fn html(bytes: &[u8], path: &Path) -> Content {
     let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    // A picture used many times is read once.
+    let mut seen: HashMap<std::path::PathBuf, Option<Arc<[u8]>>> = HashMap::new();
     let mut fetch = move |reference: &str| -> Option<Arc<[u8]>> {
         let relative = within("", reference)?;
         if !Path::new(&relative)
@@ -808,7 +813,9 @@ pub fn html(bytes: &[u8], path: &Path) -> Content {
         if !file.starts_with(root.canonicalize().ok()?) || file.metadata().ok()?.len() > 64 << 20 {
             return None;
         }
-        std::fs::read(file).ok().map(Arc::from)
+        seen.entry(file)
+            .or_insert_with_key(|file| std::fs::read(file).ok().map(Arc::from))
+            .clone()
     };
     let xml = path
         .extension()
@@ -888,7 +895,7 @@ pub fn epub(bytes: Vec<u8>) -> Result<Content, Error> {
             .rsplit_once('/')
             .map_or("", |(folder, _)| folder)
             .to_owned();
-        let mut fetch = |reference: &str| package.read(&within(&folder, reference)?).map(Arc::from);
+        let mut fetch = |reference: &str| package.read_shared(&within(&folder, reference)?);
         blocks.push(Block::PageBreak);
         read_html(&source, true, &mut fetch, &mut blocks);
     }

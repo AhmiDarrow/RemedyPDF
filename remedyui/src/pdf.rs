@@ -1,12 +1,13 @@
 //! PDF documents on PDFium. Points everywhere here are the page as displayed: origin top-left,
 //! y down, the page's own /Rotate already applied (what `PageSource` and the Python app use).
 
+use crate::marks::{self, Map};
 use crate::secure;
 use crate::source::{Pages, Tiles};
 use lopdf::Permissions;
 use pdfium_render::prelude::*;
 use remedy_ui::core::{Rect, Size};
-use remedy_ui::pages::{PageText, TextRun};
+use remedy_ui::pages::{Annotation, PageText, TextRun};
 use remedy_ui::paint::Image;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -31,7 +32,7 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-fn other(e: impl std::fmt::Display) -> Error {
+pub(crate) fn other(e: impl std::fmt::Display) -> Error {
     Error::Other(e.to_string())
 }
 
@@ -101,9 +102,11 @@ fn library() -> Result<&'static Pdfium, Error> {
 pub struct PdfFile {
     doc: Mutex<PdfDocument<'static>>,
     /// Cached: the UI thread asks while a worker may hold the document.
-    sizes: Vec<Size>,
+    sizes: Mutex<Vec<Size>>,
     /// Set when the file was opened with a password; saving protects it again.
     protection: Option<(String, Permissions)>,
+    /// The text marks and notes taken off the pages when the file was read.
+    found: Vec<Annotation>,
 }
 
 /// Pixels per point used to convert coordinates through PDFium's integer pixel space.
@@ -118,14 +121,9 @@ fn precise(page: &PdfPage) -> PdfRenderConfig {
 }
 
 /// Displayed point to PDF user space.
-fn to_user(page: &PdfPage, x: f32, y: f32) -> Result<(PdfPoints, PdfPoints), Error> {
+pub(crate) fn to_user(page: &PdfPage, x: f32, y: f32) -> Result<(PdfPoints, PdfPoints), Error> {
     page.pixels_to_points(px(x), px(y), &precise(page))
         .map_err(other)
-}
-
-/// The page's /Rotate in degrees. Added content is turned by this much so it reads upright.
-fn turn(page: &PdfPage) -> f32 {
-    page.rotation().map(|r| r.as_degrees()).unwrap_or(0.0)
 }
 
 impl PdfFile {
@@ -166,19 +164,22 @@ impl PdfFile {
             }
             Err(e) => return Err(other(e)),
         };
-        let sizes: Vec<Size> = doc
-            .pages()
-            .iter()
-            .map(|p| Size::new(p.width().value, p.height().value))
-            .collect();
+        let sizes = sizes_of(&doc);
         if sizes.is_empty() {
             return Err(Error::Empty);
         }
+        let found = marks::take(&doc);
         Ok(PdfFile {
             doc: Mutex::new(doc),
-            sizes,
+            sizes: Mutex::new(sizes),
             protection,
+            found,
         })
+    }
+
+    /// The text marks and notes the file held when it was read.
+    pub fn annotations(&self) -> Vec<Annotation> {
+        self.found.clone()
     }
 
     fn doc(&self) -> MutexGuard<'_, PdfDocument<'static>> {
@@ -202,54 +203,66 @@ impl PdfFile {
         let mut doc = self.doc();
         let font = doc.fonts_mut().helvetica();
         let mut page = doc.pages().get(page as _).map_err(other)?;
-        let degrees = turn(&page);
+        let map = Map::of(&page)?;
+        let color = PdfColor::new(color[0], color[1], color[2], 255);
         for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
-            let (ux, uy) = to_user(&page, x, y + n as f32 * size * 1.2)?;
-            let mut object =
-                PdfPageTextObject::new(&doc, line, font, PdfPoints::new(size)).map_err(other)?;
-            object
-                .set_fill_color(PdfColor::new(color[0], color[1], color[2], 255))
-                .map_err(other)?;
-            object
-                .rotate_counter_clockwise_degrees(degrees)
-                .map_err(other)?;
-            object.translate(ux, uy).map_err(other)?;
-            page.objects_mut().add_text_object(object).map_err(other)?;
+            let at = remedy_ui::core::Point::new(x, y + n as f32 * size * 1.2);
+            marks::place_text(&doc, &mut page, &map, at, line, font, size, color)?;
         }
         Ok(())
     }
 
     /// Places a picture inside `area`, keeping its proportions, centred.
     pub fn add_image(&self, page: usize, area: Rect, picture: &Path) -> Result<(), Error> {
-        let picture = image::open(picture).map_err(other)?;
-        let (w, h) = (picture.width() as f32, picture.height() as f32);
-        let fit = (area.width() / w).min(area.height() / h);
-        if !(fit > 0.0 && fit.is_finite()) {
-            return Err(other("the picture or the area is empty"));
-        }
-        let (w, h) = (w * fit, h * fit);
-        let left = area.min.x + (area.width() - w) / 2.0;
-        let bottom = area.min.y + (area.height() + h) / 2.0;
-
+        let picture = marks::picture(picture)?;
         let doc = self.doc();
         let mut page = doc.pages().get(page as _).map_err(other)?;
-        let (ux, uy) = to_user(&page, left, bottom)?;
-        let degrees = turn(&page);
-        // shortcut: JPEGs are stored decoded (same pixels, bigger file); use
-        // FPDFImageObj_LoadJpegFile if file size matters.
-        let mut object = PdfPageImageObject::new(&doc, &picture).map_err(other)?;
-        object.scale(w, h).map_err(other)?;
-        object
-            .rotate_counter_clockwise_degrees(degrees)
-            .map_err(other)?;
-        object.translate(ux, uy).map_err(other)?;
-        page.objects_mut().add_image_object(object).map_err(other)?;
-        Ok(())
+        let map = Map::of(&page)?;
+        marks::place_image(&doc, &mut page, &map, area, &picture)
     }
 
-    /// Saves, protecting again if the file was opened with a password.
-    pub fn save(&self, path: &Path) -> Result<(), Error> {
-        let bytes = self.doc().save_to_bytes().map_err(other)?;
+    /// Saves with `marks` written into it (the document in memory stays without them),
+    /// protecting it again if the file was opened with a password.
+    pub fn save(&self, path: &Path, marks: &[Annotation]) -> Result<(), Error> {
+        let mut bytes = self.doc().save_to_bytes().map_err(other)?;
+        if !marks.is_empty() {
+            let mut copy = library()?
+                .load_pdf_from_byte_vec(bytes, None)
+                .map_err(other)?;
+            marks::write(&mut copy, marks)?;
+            bytes = copy.save_to_bytes().map_err(other)?;
+        }
+        self.finish(bytes, path)
+    }
+
+    /// Saves the pages `range` as a PDF of their own at `path`, with their `marks` and the
+    /// same protection.
+    pub fn extract(
+        &self,
+        range: std::ops::Range<usize>,
+        marks: &[Annotation],
+        path: &Path,
+    ) -> Result<(), Error> {
+        let bytes = self.pages_as_pdf(range.clone())?;
+        let mut doc = library()?
+            .load_pdf_from_byte_vec(bytes, None)
+            .map_err(other)?;
+        let marks: Vec<Annotation> = marks
+            .iter()
+            .filter(|m| range.contains(&m.page))
+            .cloned()
+            .map(|mut m| {
+                m.page -= range.start;
+                m
+            })
+            .collect();
+        marks::write(&mut doc, &marks)?;
+        let bytes = doc.save_to_bytes().map_err(other)?;
+        self.finish(bytes, path)
+    }
+
+    /// Protects `bytes` again if the file was opened with a password, and writes them.
+    fn finish(&self, bytes: Vec<u8>, path: &Path) -> Result<(), Error> {
         let bytes = match &self.protection {
             Some((password, permissions)) => {
                 secure::protect(&bytes, password, *permissions).map_err(other)?
@@ -257,6 +270,112 @@ impl PdfFile {
             None => bytes,
         };
         secure::write_atomic(path, &bytes).map_err(other)
+    }
+
+    fn sizes(&self) -> MutexGuard<'_, Vec<Size>> {
+        self.sizes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads the page sizes again after pages were added, removed or turned.
+    fn resized(&self, doc: &PdfDocument) {
+        *self.sizes() = sizes_of(doc);
+    }
+
+    // ---- Pages ----
+    // Each change has an exact inverse, so undo keeps no copy of the whole file: removed
+    // pages are kept as a small PDF of their own.
+
+    /// Turns a page by `quarters` quarter turns clockwise (negative: counterclockwise).
+    pub fn rotate_page(&self, page: usize, quarters: i32) -> Result<(), Error> {
+        const TURNS: [PdfPageRenderRotation; 4] = [
+            PdfPageRenderRotation::None,
+            PdfPageRenderRotation::Degrees90,
+            PdfPageRenderRotation::Degrees180,
+            PdfPageRenderRotation::Degrees270,
+        ];
+        let doc = self.doc();
+        let mut p = doc.pages().get(page as _).map_err(other)?;
+        let now = p
+            .rotation()
+            .map_or(0, |r| (r.as_degrees() / 90.0).round() as i32);
+        p.set_rotation(TURNS[(now + quarters).rem_euclid(4) as usize]);
+        drop(p);
+        self.resized(&doc);
+        Ok(())
+    }
+
+    /// The pages `range` as a PDF of their own.
+    pub fn pages_as_pdf(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>, Error> {
+        if range.is_empty() {
+            return Err(other("no pages"));
+        }
+        let doc = self.doc();
+        let mut out = library()?.create_new_pdf().map_err(other)?;
+        out.pages_mut()
+            .copy_page_range_from_document(&doc, range.start as _..=(range.end - 1) as _, 0)
+            .map_err(other)?;
+        out.save_to_bytes().map_err(other)
+    }
+
+    /// Removes `count` pages from `page` on, returning them as a PDF of their own.
+    pub fn take_pages(&self, page: usize, count: usize) -> Result<Vec<u8>, Error> {
+        if count >= self.count() {
+            return Err(other("a document keeps at least one page"));
+        }
+        let kept = self.pages_as_pdf(page..page + count)?;
+        let doc = self.doc();
+        for _ in 0..count {
+            doc.pages()
+                .get(page as _)
+                .map_err(other)?
+                .delete()
+                .map_err(other)?;
+        }
+        self.resized(&doc);
+        Ok(kept)
+    }
+
+    /// Puts every page of the PDF `bytes` in at `page`, returning how many there were and
+    /// the text marks and notes they hold (on their new page numbers) for the view.
+    /// `password` opens a protected one.
+    pub fn put_pages(
+        &self,
+        page: usize,
+        bytes: &[u8],
+        password: Option<&str>,
+    ) -> Result<(usize, Vec<Annotation>), Error> {
+        let source = PdfFile::from_bytes(bytes.to_vec(), password)?;
+        let count = source.count();
+        let from = source.doc();
+        let mut doc = self.doc();
+        doc.pages_mut()
+            .copy_page_range_from_document(&from, 0..=(count - 1) as _, page as _)
+            .map_err(other)?;
+        self.resized(&doc);
+        let marks = source
+            .found
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                m.page += page;
+                m
+            })
+            .collect();
+        Ok((count, marks))
+    }
+
+    /// Adds a blank page at `page`, the size of page `like`.
+    pub fn insert_blank(&self, page: usize, like: usize) -> Result<(), Error> {
+        let size = self.size(like).unwrap_or(Size::new(612.0, 792.0));
+        let mut doc = self.doc();
+        doc.pages_mut()
+            .create_page_at_index(
+                PdfPagePaperSize::Custom(PdfPoints::new(size.width), PdfPoints::new(size.height)),
+                page as _,
+            )
+            .map_err(other)?;
+        self.resized(&doc);
+        Ok(())
     }
 
     fn page_runs(&self, page: usize) -> Option<PageText> {
@@ -279,17 +398,35 @@ impl PdfFile {
             .segments()
             .iter()
             .filter_map(|segment| {
-                let mut run = TextRun::new(segment.text(), place(segment.bounds())?);
-                if let Ok(chars) = segment.chars() {
-                    let boxes: Vec<Rect> = chars
-                        .iter()
-                        .filter_map(|c| place(c.loose_bounds().ok()?))
-                        .collect();
-                    if boxes.len() == run.len() {
-                        run.chars = boxes;
-                    }
+                let text: Vec<char> = segment.text().chars().collect();
+                let boxes: Vec<Rect> = segment.chars().map_or_else(
+                    |_| Vec::new(),
+                    |chars| {
+                        chars
+                            .iter()
+                            .filter_map(|c| place(c.loose_bounds().ok()?))
+                            .collect()
+                    },
+                );
+                // PDFium ends a word placed on its own with the space it infers. The view
+                // joins runs with a space itself, so an edge space would make two, and a
+                // search for words across runs would miss.
+                let lead = text.iter().take_while(|c| c.is_whitespace()).count();
+                let trail = text[lead..].iter().rev().take_while(|c| c.is_whitespace()).count();
+                let kept = lead..text.len() - trail;
+                if kept.is_empty() {
+                    return None;
                 }
-                (!run.is_empty()).then_some(run)
+                let words: String = text[kept.clone()].iter().collect();
+                if boxes.len() == text.len() {
+                    let boxes = boxes[kept].to_vec();
+                    let whole = boxes.iter().copied().reduce(Rect::union)?;
+                    let mut run = TextRun::new(words, whole);
+                    run.chars = boxes;
+                    Some(run)
+                } else {
+                    Some(TextRun::new(words, place(segment.bounds())?))
+                }
             })
             .collect();
         (!runs.is_empty()).then_some(PageText { runs })
@@ -298,11 +435,11 @@ impl PdfFile {
 
 impl Tiles for PdfFile {
     fn count(&self) -> usize {
-        self.sizes.len()
+        self.sizes().len()
     }
 
     fn size(&self, page: usize) -> Option<Size> {
-        self.sizes.get(page).copied()
+        self.sizes().get(page).copied()
     }
 
     fn runs(&self, page: usize) -> Option<PageText> {
@@ -340,8 +477,21 @@ impl Tiles for PdfFile {
 
 crate::source::page_source!(PdfFile);
 
-/// Saves any document as a PDF of page pictures at twice its size, as 1.x exports.
-pub fn export(pages: &dyn Pages, path: &Path) -> Result<(), Error> {
+/// Every page's size as displayed, read without loading the pages.
+fn sizes_of(doc: &PdfDocument) -> Vec<Size> {
+    let pages = doc.pages();
+    (0..pages.len())
+        .map(|i| {
+            pages.page_size(i).map_or(Size::new(612.0, 792.0), |r| {
+                Size::new(r.width().value, r.height().value)
+            })
+        })
+        .collect()
+}
+
+/// Saves any document as a PDF of page pictures at twice its size, as 1.x exports, with
+/// `marks` written on its pages.
+pub fn export(pages: &dyn Pages, path: &Path, marks: &[Annotation]) -> Result<(), Error> {
     let mut doc = library()?.create_new_pdf().map_err(other)?;
     for index in 0..pages.count() {
         let size = pages.size(index).ok_or(Error::Empty)?;
@@ -366,6 +516,7 @@ pub fn export(pages: &dyn Pages, path: &Path) -> Result<(), Error> {
         object.scale(size.width, size.height).map_err(other)?;
         page.objects_mut().add_image_object(object).map_err(other)?;
     }
+    marks::write(&mut doc, marks)?;
     let bytes = doc.save_to_bytes().map_err(other)?;
     secure::write_atomic(path, &bytes).map_err(other)
 }

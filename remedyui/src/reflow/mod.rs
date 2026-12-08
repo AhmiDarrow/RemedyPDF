@@ -280,7 +280,9 @@ impl Layout {
                 flow.y += 0.75;
                 flow.owed = 6.0;
             }
-            Block::PageBreak => flow.turn(),
+            // A table cell has no pages: a break inside one is not a page break.
+            Block::PageBreak if flow.bottom.is_finite() => flow.turn(),
+            Block::PageBreak => {}
         }
     }
 
@@ -345,7 +347,13 @@ impl Layout {
                 let mut limits = image::Limits::default();
                 limits.max_alloc = Some(512 << 20);
                 reader.limits(limits);
-                let mut pixels = reader.decode().ok()?.into_rgba8();
+                let mut picture = reader.decode().ok()?;
+                // A page is 400 x 600 points: more than this is never seen, even zoomed in.
+                const MOST: u32 = 4096;
+                if picture.width().max(picture.height()) > MOST {
+                    picture = picture.resize(MOST, MOST, image::imageops::FilterType::Triangle);
+                }
+                let mut pixels = picture.into_rgba8();
                 for p in pixels.pixels_mut() {
                     let a = u32::from(p.0[3]);
                     for c in &mut p.0[..3] {

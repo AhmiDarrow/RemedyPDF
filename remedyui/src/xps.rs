@@ -667,8 +667,18 @@ struct PageReader<'a> {
     draws: Vec<Item>,
     /// How many visual brushes are being read, one inside another.
     nested: usize,
+    /// Work done on this page: shapes made, visual brushes built. Brushes can use each
+    /// other as resources, so a few kilobytes could ask for billions of shapes; a page past
+    /// these is drawn as far as it got.
+    made: usize,
+    brushes: usize,
     runs: Vec<TextRun>,
 }
+
+/// More shapes than any real page draws (a dense map is tens of thousands).
+const MOST_SHAPES: usize = 1_000_000;
+/// More visual brushes (patterns) than any real page builds.
+const MOST_BRUSHES: usize = 4_096;
 
 /// The element given for a property, written as `<Path.Fill><SolidColorBrush/></Path.Fill>`.
 fn property<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
@@ -751,21 +761,10 @@ impl PageReader<'_> {
         let found = part(&mut reader.package, &name).and_then(|data| {
             let pages = crate::pictures::Pictures::image(data).ok()?;
             let size = pages.size(0)?;
-            let tile = {
-                let pixels = pages.pixel_size(0)?;
-                let scale = pixels.0 as f32 / size.width;
-                pages
-                    .render_tile(
-                        0,
-                        Rect::new(0.0, 0.0, size.width, size.height),
-                        scale,
-                        pixels.0,
-                        pixels.1,
-                    )
-                    .ok()?
-            };
-            let mut pixmap = Pixmap::new(tile.width, tile.height)?;
-            pixmap.data_mut().copy_from_slice(&tile.pixels);
+            // With its transparency: a logo shows what lies under it.
+            let picture = pages.premultiplied(0).ok()?;
+            let mut pixmap = Pixmap::new(picture.width(), picture.height())?;
+            pixmap.data_mut().copy_from_slice(picture.as_raw());
             // The picture's size in XPS units, from the resolution it states.
             Some((Arc::new(pixmap), size.width / POINTS, size.height / POINTS))
         });
@@ -836,9 +835,10 @@ impl PageReader<'_> {
             }
             "VisualBrush" => {
                 // A brush that draws itself would never end.
-                if self.nested >= 4 {
+                if self.nested >= 4 || self.brushes >= MOST_BRUSHES {
                     return None;
                 }
+                self.brushes += 1;
                 let [vx, vy, vw, vh] = numbers(node.attribute("Viewbox")?)[..] else {
                     return None;
                 };
@@ -1047,6 +1047,10 @@ impl PageReader<'_> {
     }
 
     fn draw(&mut self, draw: Draw) {
+        if self.made >= MOST_SHAPES {
+            return;
+        }
+        self.made += 1;
         self.draws.push(Item::Draw(Box::new(draw)));
     }
 
@@ -1346,6 +1350,8 @@ impl Xps {
                 draws: Vec::new(),
                 runs: Vec::new(),
                 nested: 0,
+                made: 0,
+                brushes: 0,
             };
             page.read_resources(root);
             let scope = Scope {

@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             other => other?.pages(),
         };
         if a[0] == "export" {
-            return Ok(export(&*pages, a[3].as_ref())?);
+            return Ok(export(&*pages, a[3].as_ref(), &[])?);
         }
         for n in 0..pages.count() {
             let size = pages.size(n).ok_or("no page")?;
@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "edit" => {
             file.add_text(0, 72.0, 200.0, "Added by Remedy", 18.0, [0, 0, 200])?;
             file.add_image(0, Rect::new(72.0, 250.0, 272.0, 450.0), a[4].as_ref())?;
-            file.save(a[3].as_ref())?;
+            file.save(a[3].as_ref(), &[])?;
         }
         _ => return Err("unknown command".into()),
     }

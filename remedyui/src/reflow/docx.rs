@@ -5,7 +5,6 @@ use crate::pdf::Error;
 use crate::zipped::Package;
 use roxmltree::Node;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Word's usual body size; sizes are shown in proportion to it.
 const WORD_BODY: f32 = 11.0;
@@ -78,7 +77,7 @@ impl Look {
             child(properties, "sz").and_then(|n| value(n, "val")?.parse::<f32>().ok())
         {
             // Half points.
-            self.size = Some(size / 2.0);
+            self.size = Some((size / 2.0).clamp(1.0, 819.0));
         }
         if let Some(hex) = child(properties, "color").and_then(|n| value(n, "val"))
             && hex.len() == 6
@@ -539,7 +538,7 @@ impl Reader {
         let Some(path) = found.and_then(|id| self.links.get(id)).cloned() else {
             return;
         };
-        let Some(data) = self.package.read(&path) else {
+        let Some(data) = self.package.read_shared(&path) else {
             return;
         };
         // The width in EMUs, 12700 to the point.
@@ -554,7 +553,7 @@ impl Reader {
             open.marker = None;
         }
         self.blocks.push(Block::Picture {
-            data: Arc::from(data),
+            data,
             width,
             align: blank.align,
         });

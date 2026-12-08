@@ -5,7 +5,7 @@
 //!
 //! What is trusted: a download signed with RemedyPDF's update key. Nothing else is run.
 
-use super::{Handle, NAME, VERSION};
+use super::{Handle, VERSION};
 #[cfg(not(target_os = "android"))]
 use remedy_ui::update::Apply;
 use remedy_ui::update::{self as up, BannerText, Feed, UpdateConfig, UpdateState};
@@ -104,6 +104,7 @@ pub fn check_now(shell: &Handle) {
 }
 
 fn check(shell: &Handle, by_hand: bool) {
+    shell.update_asked.set(by_hand);
     if busy(shell) {
         if !by_hand {
             schedule(shell, EVERY);
@@ -185,10 +186,11 @@ fn dismiss_later(shell: &Handle) {
     });
 }
 
-/// Where a download goes.
+/// Where a download goes: the app's own folder, which no other account can write (a shared
+/// temporary folder could be prepared by someone else).
 #[cfg(not(target_os = "android"))]
-fn download_folder() -> Option<PathBuf> {
-    Some(std::env::temp_dir().join(format!("{NAME}-update")))
+fn download_folder(shell: &Handle) -> Option<PathBuf> {
+    Some(shell.app.data_dir()?.join("update"))
 }
 
 /// The app's cache: Android has no shared temporary folder an app may write.
@@ -198,8 +200,8 @@ fn cache_folder() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "android")]
-fn download_folder() -> Option<PathBuf> {
-    Some(cache_folder()?.join(format!("{NAME}-update")))
+fn download_folder(_: &Handle) -> Option<PathBuf> {
+    Some(cache_folder()?.join(format!("{}-update", super::NAME)))
 }
 
 /// Hands a verified APK to Android's installer, which asks the person to confirm. The APK
@@ -233,7 +235,7 @@ pub fn download(shell: &Handle) {
     shell.update.set(UpdateState::Downloading(None));
     let state = shell.update;
     let waker = remedy_ui::reactive::waker().ok();
-    let Some(folder) = download_folder() else {
+    let Some(folder) = download_folder(shell) else {
         return fail(shell, "there is nowhere to download to");
     };
     let done = shell.clone();
@@ -312,12 +314,19 @@ fn install(shell: &Handle, file: &Path, release: &up::Release) {
     }
 }
 
-/// Says what went wrong, and opens the download page so the update can be done by hand.
+/// Says what went wrong. When the person asked for the update, the download page opens so
+/// they can install it themselves; an automatic one never opens a page by itself.
 fn fail(shell: &Handle, detail: &str) {
-    shell.update.set(UpdateState::Failed(format!(
-        "The update could not finish ({detail}). The download page is opening so you can install it yourself."
-    )));
-    shell.app.open_url(RELEASES, |_| {});
+    if shell.update_asked.get() {
+        shell.update.set(UpdateState::Failed(format!(
+            "The update could not finish ({detail}). The download page is opening so you can install it yourself."
+        )));
+        shell.app.open_url(RELEASES, |_| {});
+    } else {
+        shell.update.set(UpdateState::Failed(format!(
+            "The update could not finish ({detail}). Help → Check for Updates tries again."
+        )));
+    }
 }
 
 /// The strip under the toolbar: what an update is doing.
@@ -333,6 +342,7 @@ pub fn banner(shell: &Handle, ui: &Ui) -> El {
         &words,
         move || {
             if let Some(shell) = weak.upgrade() {
+                shell.update_asked.set(true);
                 download(&shell);
             }
         },

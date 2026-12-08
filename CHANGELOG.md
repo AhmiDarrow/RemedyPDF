@@ -2,6 +2,20 @@
 
 All notable changes to RemedyPDF are documented in this file.
 
+## [2.1.0] - 2026-12-08
+
+RemedyPDF becomes an editor.
+
+- **Mark up any document.** A tools bar (Edit, or Ctrl+E) for highlight, underline, strikeout and squiggly underline, drawing, notes, text boxes, boxes, ovals, lines, arrows and pictures, in six colors and three sizes. Select text and pick a mark to mark it.
+- Marks stay movable, resizable and editable until you save: drag, drag a corner, arrow keys to nudge, Delete, Enter for a comment or the text. Ctrl+Z and Ctrl+Y undo and redo every edit.
+- Highlights, underlines, strikeouts and notes are saved as real PDF annotations that other apps read, and are editable again when a PDF is reopened. Drawings, shapes, text and pictures are written into the page.
+- Text you add is saved in RemedyPDF's own font, so any language it writes is kept as real, searchable text (it was Helvetica, which lost most non-Latin letters).
+- Marks on e-books, comics, images and other formats are written into the PDF they save as.
+- **Pages:** rotate (saved in the file), insert a blank page, duplicate, move up and down, delete, extract a page to its own PDF, and insert the pages of another PDF (password-protected ones too). All undoable.
+- **Page thumbnails** (Pages, or F4).
+- Faster: saving runs in the background, and PDFs open without loading every page to measure it.
+- On RemedyUI 3.0.1.
+
 ## [2.0.2] - 2026-12-03
 
 - Keep unsaved edits when another document finishes opening and ignore superseded open requests.

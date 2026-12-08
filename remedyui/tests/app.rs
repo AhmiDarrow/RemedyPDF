@@ -384,8 +384,7 @@ fn editing_saving_and_not_losing_changes() {
     d.app.frames(3);
     d.will_pick(&picture);
     assert!(d.app.press(Role::MenuItem, "Add Image…"), "{:?}", d.words());
-    d.app.frames(3);
-    assert!(d.shell.has_changes(), "{:?}", d.words());
+    d.wait("the picture is placed", |d| d.shell.has_changes());
     d.ctrl(Key::char('s'));
     assert!(std::fs::metadata(&path).unwrap().len() > before);
 
@@ -437,15 +436,19 @@ fn other_formats_are_read_only_and_save_as_pdf() {
     let mut d = Driver::new();
     d.open(&path, 1);
     d.shot("text");
+    // Text added to any format is written into the PDF it saves as.
     d.ctrl(Key::char('t'));
-    assert!(d.shows("This format is read-only"), "{:?}", d.words());
-    d.press("OK");
+    assert!(d.shows("Add text at (72, 72) on page 1"), "{:?}", d.words());
+    d.app.type_text("Added to plain text");
+    d.key(Key::Enter);
+    assert!(d.shell.has_changes());
     // Save on a text file asks where to put the PDF.
     let out = folder.path().join("notes-copy");
     d.will_pick(&out);
     d.ctrl(Key::char('s'));
     d.wait("the export", |d| d.status().starts_with("notes-copy.pdf"));
     assert!(out.with_extension("pdf").is_file());
+    assert!(text_of(&out.with_extension("pdf"), None).contains("Added to plain text"));
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "Plain notes\nsecond line\n",
@@ -533,7 +536,7 @@ fn leaving_keeps_unsaved_changes_for_the_next_start() {
         .map(|r| r.text)
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(page_two.contains("Kept while away"), "{page_two}");
+    assert!(page_two.contains("Kept while away"), "{page_two:?}");
     // The note was used up: a third start opens empty.
     let d = Driver::with_data(&data);
     assert!(d.status().starts_with("Ready"), "{}", d.status());

@@ -1,5 +1,6 @@
 pub mod app;
 pub mod document;
+pub mod marks;
 pub mod pdf;
 pub mod pictures;
 pub mod reflow;

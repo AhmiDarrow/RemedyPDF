@@ -104,6 +104,16 @@ impl Pictures {
             .filter(|(_, name)| is_page(name))
             .collect();
         let indices: Vec<usize> = wanted.iter().map(|(i, _)| *i).collect();
+        // The same limit against bombs as zip packages, from the sizes the archive states.
+        let unpacked: u64 = archive
+            .member_refs()
+            .enumerate()
+            .filter(|(i, _)| indices.contains(i))
+            .map(|(_, m)| m.to_owned().meta.unpacked_size)
+            .fold(0, u64::saturating_add);
+        if unpacked > crate::zipped::MAX_UNPACKED {
+            return Err(other("the file unpacks to more than 4 GB"));
+        }
         // One pass: a solid archive is decoded once, not once per page.
         let contents = archive
             .read_members_at(&indices, password)
@@ -138,18 +148,36 @@ impl Pictures {
         Some((image.width(), image.height()))
     }
 
-    fn pixels(&self, index: usize) -> Result<Arc<RgbaImage>, Error> {
-        let mut cache = self.decoded.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, image)) = cache.iter().find(|(i, _)| *i == index) {
-            return Ok(image.clone());
-        }
+    /// Page `index` upright, with its own transparency (straight alpha).
+    fn decode(&self, index: usize) -> Result<RgbaImage, Error> {
         let page = self.pages.get(index).ok_or_else(|| other("no such page"))?;
         let data = at_directory(&page.data, page.directory);
         let mut decoder = decoder(&data)?;
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         let mut image = DynamicImage::from_decoder(decoder).map_err(other)?;
         image.apply_orientation(orientation);
-        let mut image = image.into_rgba8();
+        Ok(image.into_rgba8())
+    }
+
+    /// Page `index` as a picture drawn over other things: premultiplied, transparent where
+    /// the file is.
+    pub fn premultiplied(&self, index: usize) -> Result<RgbaImage, Error> {
+        let mut image = self.decode(index)?;
+        for p in image.pixels_mut() {
+            let a = u32::from(p.0[3]);
+            for c in &mut p.0[..3] {
+                *c = ((u32::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+        Ok(image)
+    }
+
+    fn pixels(&self, index: usize) -> Result<Arc<RgbaImage>, Error> {
+        let mut cache = self.decoded.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, image)) = cache.iter().find(|(i, _)| *i == index) {
+            return Ok(image.clone());
+        }
+        let mut image = self.decode(index)?;
         // On white paper, so what is drawn is opaque.
         for p in image.pixels_mut() {
             let a = u32::from(p.0[3]);
@@ -281,6 +309,25 @@ fn decoder(data: &[u8]) -> Result<impl ImageDecoder + '_, Error> {
 }
 
 fn page(data: Arc<[u8]>, directory: Option<u32>) -> Result<Page, Error> {
+    // A page of a multi-page TIFF is measured from its own directory, without a copy.
+    if let Some(at) = directory {
+        let tiff = Tiff::new(&data).ok_or_else(|| other("not a TIFF"))?;
+        let (mut w, mut h, turned) = tiff.size_at(at as usize).ok_or_else(|| other("a TIFF page has no size"))?;
+        let (mut dpi_x, mut dpi_y) = match tiff.resolution_at(at as usize) {
+            Some((x, y)) if x.round() >= 1.0 && y.round() >= 1.0 => (x.round(), y.round()),
+            _ => (96.0, 96.0),
+        };
+        if turned {
+            std::mem::swap(&mut w, &mut h);
+            std::mem::swap(&mut dpi_x, &mut dpi_y);
+        }
+        let size = Size::new(w as f32 * 72.0 / dpi_x, h as f32 * 72.0 / dpi_y);
+        return Ok(Page {
+            data,
+            directory,
+            size,
+        });
+    }
     let view = at_directory(&data, directory);
     let mut reader = decoder(&view)?;
     let (mut w, mut h) = reader.dimensions();
@@ -355,7 +402,33 @@ impl<'a> Tiff<'a> {
 
     /// X and Y resolution of the first image, in dots per inch.
     fn resolution(&self) -> Option<(f32, f32)> {
-        let start = self.u32(4)? as usize;
+        self.resolution_at(self.u32(4)? as usize)
+    }
+
+    /// Width, height, and whether the orientation turns it a quarter, of the image whose
+    /// directory is at `start`.
+    fn size_at(&self, start: usize) -> Option<(u32, u32, bool)> {
+        let (mut w, mut h, mut turned) = (None, None, false);
+        for n in 0..usize::from(self.u16(start)?) {
+            let entry = start + 2 + n * 12;
+            // SHORT (3) or LONG (4), held in the entry itself.
+            let number = || match self.u16(entry + 2)? {
+                3 => self.u16(entry + 8).map(u32::from),
+                4 => self.u32(entry + 8),
+                _ => None,
+            };
+            match self.u16(entry)? {
+                256 => w = number(),
+                257 => h = number(),
+                274 => turned = number().is_some_and(|o| (5..=8).contains(&o)),
+                _ => {}
+            }
+        }
+        Some((w.filter(|w| *w > 0)?, h.filter(|h| *h > 0)?, turned))
+    }
+
+    /// X and Y resolution of the image whose directory is at `start`, in dots per inch.
+    fn resolution_at(&self, start: usize) -> Option<(f32, f32)> {
         let (mut x, mut y, mut unit) = (None, None, 2);
         for n in 0..usize::from(self.u16(start)?) {
             let entry = start + 2 + n * 12;
@@ -383,12 +456,13 @@ impl<'a> Tiff<'a> {
 /// The offset of every image in a classic TIFF; empty for anything else.
 fn tiff_directories(data: &[u8]) -> Vec<u32> {
     let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let Some(tiff) = Tiff::new(data) else {
         return found;
     };
     let mut next = tiff.u32(4).unwrap_or(0);
     // A chain that loops back ends where it repeats.
-    while next != 0 && !found.contains(&next) && found.len() < data.len() / 12 {
+    while next != 0 && seen.insert(next) && found.len() < data.len() / 12 {
         let Some(entries) = tiff.u16(next as usize) else {
             break;
         };

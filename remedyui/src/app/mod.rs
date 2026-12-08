@@ -2,18 +2,21 @@
 
 mod dialogs;
 pub mod look;
+mod pages;
 pub mod recovery;
 pub mod update;
 
 use crate::document::Document;
 use crate::pdf::{self, Error};
-use remedy_ui::core::Rect;
+use remedy_ui::core::{Color, Rect};
+use remedy_ui::extra::{Swatch, SwatchOptions};
 use remedy_ui::host::FileDialog;
 use remedy_ui::input::{Buttons, Chord, Key, Modifiers, Platform, PointerPhase};
 use remedy_ui::layout::Align;
 use remedy_ui::nav::Commands;
 use remedy_ui::pages::{
-    Fit, PageHit, PageInput, PageMode, PageView, Rotation, Spread, ZoomStep, page_view,
+    Annotation, AnnotationKind, AnnotationStyle, Fit, PageHit, PageInput, PageMode,
+    PageView, Rotation, Shape, Spread, Tool, ZoomStep, page_view,
 };
 use remedy_ui::reactive::{Persist, Signal};
 use remedy_ui::update::{Release, UpdateState};
@@ -42,6 +45,42 @@ const SCALES: [(&str, f32); 5] = [
     ("Large (130%)", 1.3),
     ("Extra large (150%)", 1.5),
 ];
+/// The editing tools: name, tool, and the color (from `COLORS`) it starts with.
+const TOOLS: [(&str, Tool, usize); 13] = [
+    ("Select", Tool::Select, 0),
+    ("Hand", Tool::Hand, 0),
+    ("Highlight", Tool::Highlight, 0),
+    ("Underline", Tool::Underline, 4),
+    ("Strike", Tool::Strikeout, 4),
+    ("Squiggly", Tool::Squiggly, 4),
+    ("Draw", Tool::Ink, 2),
+    ("Note", Tool::Note, 0),
+    ("Text", Tool::FreeText, 5),
+    ("Box", Tool::Shape(Shape::Rect), 4),
+    ("Oval", Tool::Shape(Shape::Ellipse), 4),
+    ("Line", Tool::Shape(Shape::Line), 4),
+    ("Arrow", Tool::Shape(Shape::Arrow), 4),
+];
+const COLORS: [(&str, [u8; 3]); 6] = [
+    ("Yellow", [255, 214, 0]),
+    ("Green", [0, 176, 80]),
+    ("Blue", [33, 118, 255]),
+    ("Pink", [236, 64, 122]),
+    ("Red", [220, 38, 38]),
+    ("Black", [0, 0, 0]),
+];
+/// Line width and text size, points.
+const SIZES: [(&str, f32, f32); 3] = [("Small", 1.0, 9.0), ("Medium", 2.0, 12.0), ("Large", 4.0, 18.0)];
+
+fn tool_index(tool: Tool) -> usize {
+    TOOLS.iter().position(|t| t.1 == tool).unwrap_or(0)
+}
+
+fn color_of(index: usize) -> Color {
+    let [r, g, b] = COLORS[index.min(COLORS.len() - 1)].1;
+    Color::rgba8(r, g, b, 255)
+}
+
 const EXTENSIONS: [&str; 22] = [
     "pdf", "epub", "xps", "oxps", "cbz", "cbr", "fb2", "mobi", "svg", "docx", "html", "htm",
     "xhtml", "txt", "png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp",
@@ -55,6 +94,12 @@ struct Prefs {
     scale: f32,
     #[serde(default = "yes")]
     auto_update: bool,
+    /// The editing tools bar is up.
+    #[serde(default)]
+    tools: bool,
+    /// The page thumbnails are up.
+    #[serde(default)]
+    thumbs: bool,
 }
 
 fn yes() -> bool {
@@ -73,6 +118,8 @@ impl Default for Prefs {
             book: false,
             scale,
             auto_update: true,
+            tools: false,
+            thumbs: false,
         }
     }
 }
@@ -129,9 +176,28 @@ pub struct Shell {
     update_failures: Cell<u32>,
     update_checking: Cell<bool>,
     update_check_visible: Cell<bool>,
+    /// The person asked for the update now in hand (Check for Updates, or Install).
+    update_asked: Cell<bool>,
     /// The newer release found, and its verified download once there is one.
     release: RefCell<Option<Release>>,
     downloaded: RefCell<Option<PathBuf>>,
+    /// Page edits (the PDF's own content) made since it was opened, less those undone.
+    revision: Cell<i64>,
+    /// What was last saved or opened: the revision and the annotations.
+    saved: RefCell<(i64, Vec<Annotation>)>,
+    /// The document holds unsaved changes brought back from a recovery copy.
+    recovered: Cell<bool>,
+    /// Bumped for each document shown: an undo step for another document does nothing.
+    shown: Cell<u64>,
+    /// The editing tool, as an index into `TOOLS`.
+    tool: Signal<usize>,
+    /// Each tool's color, as an index into `COLORS`.
+    tool_colors: RefCell<[usize; TOOLS.len()]>,
+    color: Signal<Option<usize>>,
+    /// Line width and text size, as an index into `SIZES`.
+    size: Signal<usize>,
+    editing: Signal<bool>,
+    thumbs: Signal<bool>,
     /// Where the pages go.
     stage: RefCell<Option<El>>,
     /// The find field, while the bar is up.
@@ -182,6 +248,8 @@ impl Shell {
                 book: self.book.get_untracked().unwrap_or(false),
                 scale: self.scale.get_untracked().unwrap_or(1.0),
                 auto_update: self.auto_update.get_untracked().unwrap_or(true),
+                tools: self.editing.get_untracked().unwrap_or(false),
+                thumbs: self.thumbs.get_untracked().unwrap_or(false),
             };
             // A preference that cannot be written is only forgotten.
             let _ = store.save(&prefs_key(), &prefs);
@@ -369,11 +437,34 @@ impl Shell {
                 }
             }
         });
+        // Opening a mark (double-click, Enter, or a note just placed) edits what it says.
+        let shell = Rc::downgrade(self);
+        view.on_open_annotation(move |a| {
+            if let Some(shell) = shell.upgrade() {
+                shell.edit_annotation(a);
+            }
+        });
+        if let Document::Pdf(file) = &*document {
+            view.set_annotations(file.annotations());
+        }
         let label = file_name(path);
         if let Some(stage) = self.stage.borrow().as_ref() {
             stage.clear();
             let pages = page_view(&self.ui, &view, label);
-            stage.clone().child(pages.clone());
+            let thumbs = self.thumbs;
+            let rail = {
+                let (ui, view) = (self.ui.clone(), view.clone());
+                remedy_ui::view::show(&self.ui, move || thumbs.get(), move || {
+                    remedy_ui::pages::thumbnails(&ui, &view)
+                })
+            };
+            stage.clone().child(
+                w::row(&self.ui)
+                    .grow(1.0)
+                    .fill_width()
+                    .child(rail)
+                    .child(pages.clone()),
+            );
             // Keys go to the pages: scrolling, copying, selecting.
             self.ui
                 .after(std::time::Duration::ZERO, move || pages.focus());
@@ -388,7 +479,6 @@ impl Shell {
             path: path.clone(),
             writable: !unsaved && !cfg!(target_os = "android"),
         });
-        self.dirty.set(unsaved);
         if unsaved {
             self.recovering.set(false);
             if let Some(data) = self.app.data_dir() {
@@ -396,6 +486,16 @@ impl Shell {
             }
             self.say("Your unsaved changes were recovered. Save to keep them.");
         }
+        self.shown.set(self.shown.get() + 1);
+        self.revision.set(0);
+        let marks = self
+            .view()
+            .and_then(|v| v.annotations().get_untracked().ok())
+            .unwrap_or_default();
+        *self.saved.borrow_mut() = (0, marks);
+        self.recovered.set(unsaved);
+        self.apply_tool();
+        self.refresh_dirty();
         self.finding.set(false);
         self.recolor();
         self.changed.update(|n| *n += 1);
@@ -412,6 +512,7 @@ impl Shell {
         self.keeping_changes("Save before closing the document?", |shell| {
             shell.cancel_load();
             *shell.open.borrow_mut() = None;
+            shell.shown.set(shell.shown.get() + 1);
             shell.dirty.set(false);
             shell.finding.set(false);
             if let Some(stage) = shell.stage.borrow().as_ref() {
@@ -481,6 +582,8 @@ impl Shell {
             });
     }
 
+    /// Writes the document to `path` off the UI thread: a PDF with its marks written in, any
+    /// other format as a PDF of its pages (opened afterwards, so it can be edited).
     fn write(self: &Rc<Self>, path: PathBuf, then: impl FnOnce(&Handle) + 'static) {
         let Some(open) = self.current() else { return };
         if self.busy.get_untracked().unwrap_or(false)
@@ -489,59 +592,84 @@ impl Shell {
         {
             return;
         }
-        let done = move |shell: &Handle, path: PathBuf, result: Result<(), Error>| match result {
-            Ok(()) => {
-                if let Some(open) = shell.open.borrow_mut().as_mut() {
-                    open.path.clone_from(&path);
-                    // Where a Save dialog (or the desktop) pointed: later saves go there.
-                    open.writable = true;
-                }
-                shell.dirty.set(false);
-                shell.changed.update(|n| *n += 1);
-                shell.say(format!("Saved {}", path.display()));
-                then(shell);
-            }
-            // The file on disk and the edits in memory are both as they were.
-            Err(e) => dialogs::problem(
-                shell,
-                format!("Save failed: {e}\nYour changes are still open."),
-            ),
+        let marks = open
+            .view
+            .annotations()
+            .get_untracked()
+            .unwrap_or_default();
+        let revision = self.revision.get();
+        let page = open.view.current_page().get_untracked().unwrap_or(0);
+        // What the worker writes: the PDF itself, or the pages of any other format.
+        let source = match &*open.document {
+            Document::Pdf(file) => Ok(file.clone()),
+            Document::Fixed(pages) => Err(pages.clone()),
         };
-        match &*open.document {
-            Document::Pdf(file) => {
-                let result = file.save(&path);
-                done(self, path, result);
-            }
-            Document::Fixed(pages) => {
-                self.busy.set(true);
-                let (pages, to) = (pages.clone(), path.clone());
-                let shell = self.clone();
-                self.app.background(
-                    move || pdf::export(&*pages, &to),
-                    move |result| {
-                        shell.busy.set(false);
-                        done(&shell, path, result);
-                    },
-                );
-            }
+        let (to, written) = (path.clone(), marks.clone());
+        let exported = source.is_err();
+        self.busy.set(true);
+        let shell = self.clone();
+        self.app.background(
+            move || match source {
+                Ok(file) => file.save(&to, &written),
+                Err(pages) => pdf::export(&*pages, &to, &written),
+            },
+            move |result| {
+                shell.busy.set(false);
+                match result {
+                    Ok(()) => {
+                        if let Some(open) = shell.open.borrow_mut().as_mut() {
+                            open.path.clone_from(&path);
+                            // Where a Save dialog (or the desktop) pointed: later saves go there.
+                            open.writable = true;
+                        }
+                        *shell.saved.borrow_mut() = (revision, marks);
+                        shell.recovered.set(false);
+                        shell.refresh_dirty();
+                        shell.changed.update(|n| *n += 1);
+                        shell.say(format!("Saved {}", path.display()));
+                        if exported {
+                            let at = recovery::Note {
+                                path: Some(path.clone()),
+                                page,
+                                unsaved: false,
+                                updated: None,
+                            };
+                            shell.begin_load(path, Some(at));
+                        }
+                        then(&shell);
+                    }
+                    // The file on disk and the edits in memory are both as they were.
+                    Err(e) => dialogs::problem(
+                        &shell,
+                        format!("Save failed: {e}\nYour changes are still open."),
+                    ),
+                }
+            },
+        );
+    }
+
+    /// Unsaved: page edits not saved, or annotations other than those saved.
+    fn refresh_dirty(&self) {
+        let dirty = self.current().is_some_and(|open| {
+            let saved = self.saved.borrow();
+            self.recovered.get()
+                || self.revision.get() != saved.0
+                || open.view.annotations().get_untracked().is_ok_and(|now| now != saved.1)
+        });
+        if self.dirty.get_untracked().ok() != Some(dirty) {
+            self.dirty.set(dirty);
         }
     }
 
     // ---- Editing ----
 
-    /// The page edits go to, if the document can be edited.
+    /// The open document and its current page. Marks go on any format: saving writes them
+    /// into the PDF (any other format saves as one).
     fn editable(self: &Rc<Self>) -> Option<(Open, usize)> {
         let Some(open) = self.current() else {
             self.say("Open a document first.");
             return None;
         };
-        if !matches!(*open.document, Document::Pdf(_)) {
-            dialogs::problem(
-                self,
-                "This format is read-only. Use Save As to make a PDF, then open it to edit.".into(),
-            );
-            return None;
-        }
         let page = open.view.current_page().get_untracked().unwrap_or(0);
         Some((open, page))
     }
@@ -552,6 +680,8 @@ impl Shell {
         }
     }
 
+    /// Asks for text and puts it in a text box whose top-left is (x, y). It can be moved,
+    /// resized and changed until the document is saved, when it is written into the page.
     fn text_at(self: &Rc<Self>, page: usize, x: f32, y: f32) {
         if self.editable().is_none() {
             return;
@@ -563,15 +693,23 @@ impl Shell {
             "Text to insert",
             String::new(),
             move |shell, text| {
-                if text.is_empty() {
+                if text.trim().is_empty() {
                     return;
                 }
                 let Some(open) = shell.current() else { return };
-                let Document::Pdf(file) = &*open.document else {
-                    return;
-                };
-                let result = file.add_text(page, x, y, &text, 12.0, [0, 0, 0]);
-                shell.edited(&open.view, page, result, "Text added (remember to Save)");
+                let size = SIZES[shell.size.get_untracked().unwrap_or(1).min(2)].2;
+                let lines = text.lines().count().max(1) as f32;
+                let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+                let (width, height) = (longest * size * 0.6 + 8.0, lines * size * 1.3 + 6.0);
+                let paper = open.document.pages().page_size(page);
+                // Kept on the page where it can be.
+                let x = x.min(paper.width - width).max(0.0);
+                let rect = Rect::new(x, y, x + width, y + height);
+                let color = color_of(shell.tool_colors.borrow()[tool_index(Tool::FreeText)]);
+                let kind = AnnotationKind::FreeText { rect, text, size };
+                let id = open.view.add_annotation(Annotation::new(page, kind, color));
+                open.view.select_annotation(Some(id));
+                shell.say("Text added: drag to move it, double-click to change it");
             },
         );
     }
@@ -582,7 +720,7 @@ impl Shell {
         };
         let mut dialog = FileDialog::default();
         dialog.title = "Insert Image".into();
-        let kinds = ["png", "jpg", "jpeg", "bmp", "webp"]
+        let kinds = ["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"]
             .iter()
             .map(|e| (*e).to_owned())
             .collect();
@@ -590,40 +728,169 @@ impl Shell {
         let shell = self.clone();
         self.app
             .file_dialog(Some(&self.window), dialog, move |paths| {
-                let (Some(picture), Some(open)) = (paths.into_iter().next(), shell.current())
-                else {
+                let Some(picture) = paths.into_iter().next() else {
                     return;
                 };
-                let Document::Pdf(file) = &*open.document else {
-                    return;
-                };
-                let page_size = remedy_ui::pages::PageSource::page_size(&**file, page);
-                let corner = |side: f32| (side - 72.0).clamp(73.0, 272.0);
-                let area = Rect::new(
-                    72.0,
-                    72.0,
-                    corner(page_size.width),
-                    corner(page_size.height),
+                shell.busy.set(true);
+                let placing = shell.clone();
+                shell.app.background(
+                    move || crate::marks::picture_pixels(&picture),
+                    move |result| {
+                        placing.busy.set(false);
+                        match result {
+                            Ok(image) => placing.place_picture(page, image),
+                            Err(e) => dialogs::problem(&placing, format!("Could not read the picture: {e}")),
+                        }
+                    },
                 );
-                let result = file.add_image(page, area, &picture);
-                shell.edited(&open.view, page, result, "Image added (remember to Save)");
             });
     }
 
-    fn edited(
-        self: &Rc<Self>,
-        view: &PageView,
-        page: usize,
-        result: Result<(), Error>,
-        good: &str,
-    ) {
-        match result {
-            Ok(()) => {
-                view.pages_changed(&[page]);
-                self.dirty.set(true);
-                self.say(good);
+    /// Puts a picture on `page`, fitted into the top-left of the page.
+    fn place_picture(self: &Rc<Self>, page: usize, image: remedy_ui::paint::Image) {
+        let Some(open) = self.current() else { return };
+        let paper = open.document.pages().page_size(page);
+        let corner = |side: f32| (side - 72.0).clamp(73.0, 272.0);
+        let area = Rect::new(72.0, 72.0, corner(paper.width), corner(paper.height));
+        let (w, h) = (image.width.max(1) as f32, image.height.max(1) as f32);
+        let fit = (area.width() / w).min(area.height() / h);
+        let (w, h) = (w * fit, h * fit);
+        let left = area.min.x + (area.width() - w) / 2.0;
+        let top = area.min.y + (area.height() - h) / 2.0;
+        let rect = Rect::new(left, top, left + w, top + h);
+        let kind = AnnotationKind::Image { rect, image };
+        let id = open.view.add_annotation(Annotation::new(page, kind, Color::rgba8(0, 0, 0, 255)));
+        open.view.select_annotation(Some(id));
+        self.say("Picture placed: drag to move it, drag a corner to resize it");
+    }
+
+    /// Changes what a mark says: a text box's text, or any other mark's comment.
+    fn edit_annotation(self: &Rc<Self>, a: Annotation) {
+        let id = a.id;
+        match &a.kind {
+            AnnotationKind::FreeText { text, .. } => dialogs::prompt(
+                self,
+                "Text Box".into(),
+                "Text",
+                text.clone(),
+                move |shell, text| {
+                    let Some(view) = shell.view() else { return };
+                    if text.trim().is_empty() {
+                        view.remove_annotation(id);
+                    } else {
+                        view.update_annotation(id, move |a| {
+                            if let AnnotationKind::FreeText { text: now, .. } = &mut a.kind {
+                                *now = text;
+                            }
+                        });
+                    }
+                },
+            ),
+            _ => dialogs::prompt(
+                self,
+                format!("{} Comment", a.kind_name()),
+                "Comment",
+                a.comment.clone(),
+                move |shell, text| {
+                    if let Some(view) = shell.view() {
+                        view.update_annotation(id, move |a| a.comment = text);
+                    }
+                },
+            ),
+        }
+    }
+
+    fn selected(&self) -> Option<(PageView, u64)> {
+        let view = self.view()?;
+        let id = view.selected_annotation().get_untracked().ok().flatten()?;
+        Some((view, id))
+    }
+
+    pub fn comment_selected(self: &Rc<Self>) {
+        match self.selected().and_then(|(v, id)| v.annotation(id)) {
+            Some(a) => self.edit_annotation(a),
+            None => self.say("Select a mark first: Select tool, then click it"),
+        }
+    }
+
+    pub fn delete_selected(self: &Rc<Self>) {
+        match self.selected() {
+            Some((view, id)) => {
+                view.remove_annotation(id);
             }
-            Err(e) => dialogs::problem(self, format!("Could not change the page: {e}")),
+            None => self.say("Select a mark first: Select tool, then click it"),
+        }
+    }
+
+    pub fn undo(self: &Rc<Self>) {
+        if !self.ui.undo_change() {
+            self.say("Nothing to undo");
+        }
+    }
+
+    pub fn redo(self: &Rc<Self>) {
+        if !self.ui.redo_change() {
+            self.say("Nothing to redo");
+        }
+    }
+
+    /// Gives the pages the chosen tool and how it draws.
+    fn apply_tool(&self) {
+        let Some(view) = self.view() else { return };
+        let t = self.tool.get_untracked().unwrap_or(0).min(TOOLS.len() - 1);
+        view.set_annotation_style(self.style(t));
+        view.set_tool(TOOLS[t].1);
+    }
+
+    fn style(&self, tool: usize) -> AnnotationStyle {
+        let (_, width, text_size) = SIZES[self.size.get_untracked().unwrap_or(1).min(2)];
+        AnnotationStyle {
+            color: color_of(self.tool_colors.borrow()[tool]),
+            width,
+            text_size,
+        }
+    }
+
+    /// The tool changed: its own color comes back.
+    fn chose_tool(&self) {
+        let t = self.tool.get_untracked().unwrap_or(0).min(TOOLS.len() - 1);
+        // The new tool's color is for new marks, not the one selected.
+        if let Some(view) = self.view() {
+            view.select_annotation(None);
+        }
+        let color = self.tool_colors.borrow()[t];
+        if self.color.get_untracked().ok().flatten() != Some(color) {
+            self.color.set(Some(color));
+        }
+        self.apply_tool();
+    }
+
+    /// The color or size changed: new marks get it, and so does the selected one.
+    fn chose_style(&self) {
+        let t = self.tool.get_untracked().unwrap_or(0).min(TOOLS.len() - 1);
+        if let Some(c) = self.color.get_untracked().ok().flatten() {
+            self.tool_colors.borrow_mut()[t] = c;
+        }
+        let style = self.style(t);
+        let Some(view) = self.view() else { return };
+        view.set_annotation_style(style);
+        if let Some((view, id)) = self.selected()
+            && let Some(a) = view.annotation(id)
+        {
+            let mut changed = a.clone();
+            if !matches!(changed.kind, AnnotationKind::Image { .. }) {
+                changed.color = style.color;
+            }
+            match &mut changed.kind {
+                AnnotationKind::Ink { width, .. } | AnnotationKind::Shape { width, .. } => {
+                    *width = style.width;
+                }
+                AnnotationKind::FreeText { size, .. } => *size = style.text_size,
+                _ => {}
+            }
+            if changed != a {
+                view.update_annotation(id, move |now| *now = changed);
+            }
         }
     }
 
@@ -779,6 +1046,9 @@ impl Shell {
                 view.find("");
                 view.clear_selection();
             }
+        } else if self.tool.get_untracked().unwrap_or(0) != 0 {
+            self.tool.set(0);
+            self.chose_tool();
         } else if self.reader.get_untracked().unwrap_or(false) {
             self.reader.set(false);
         } else if self.full.get_untracked().unwrap_or(false) {
@@ -907,8 +1177,37 @@ const COMMANDS: &[(&str, &str, &[&str], Act)] = &[
         s.close_document()
     }),
     ("quit", "Quit", &["Primary+Q"], |s| s.app.quit()),
+    ("undo", "Undo", &["Primary+Z"], |s| s.undo()),
+    ("redo", "Redo", &["Primary+Y", "Primary+Shift+Z"], |s| s.redo()),
     ("add-text", "Add Text…", &["Primary+T"], |s| s.add_text()),
-    ("add-image", "Add Image…", &[], |s| s.add_image()),
+    ("add-image", "Add Image…", &["Primary+Shift+P"], |s| s.add_image()),
+    ("comment", "Comment on Mark…", &[], |s| s.comment_selected()),
+    ("delete-mark", "Delete Mark", &[], |s| s.delete_selected()),
+    ("edit-tools", "Edit Tools", &["Primary+E"], |s| {
+        s.editing.update(|on| *on = !*on)
+    }),
+    ("thumbnails", "Page Thumbnails", &["F4"], |s| {
+        s.thumbs.update(|on| *on = !*on)
+    }),
+    ("rotate-page-right", "Rotate Page Right", &["Primary+Alt+R"], |s| {
+        s.rotate_page(1)
+    }),
+    ("rotate-page-left", "Rotate Page Left", &["Primary+Alt+Shift+R"], |s| {
+        s.rotate_page(-1)
+    }),
+    ("insert-blank", "Insert Blank Page", &[], |s| s.insert_blank()),
+    ("duplicate-page", "Duplicate Page", &[], |s| s.duplicate_page()),
+    ("insert-file", "Insert Pages from File…", &[], |s| {
+        s.choose_insert()
+    }),
+    ("move-page-up", "Move Page Up", &["Primary+Alt+PageUp"], |s| {
+        s.move_page(false)
+    }),
+    ("move-page-down", "Move Page Down", &["Primary+Alt+PageDown"], |s| {
+        s.move_page(true)
+    }),
+    ("delete-page", "Delete Page", &[], |s| s.delete_page()),
+    ("extract-page", "Extract Page…", &[], |s| s.choose_extract()),
     ("find", "Find…", &["Primary+F"], |s| s.find()),
     ("zoom-in", "Zoom In", &["Primary+=", "Primary++"], |s| {
         s.zoom_by(COARSE)
@@ -1165,6 +1464,15 @@ fn menus(shell: &Handle) -> Vec<MenuItem> {
     ]));
     view.push(MenuItem::submenu("Page Appearance", appearance));
     view.extend(items(&["invert", ""]));
+    let (t, t2) = (shell.clone(), shell.clone());
+    view.push(
+        MenuItem::check(
+            "Page Thumbnails",
+            move || t.thumbs.get(),
+            move |on| t2.thumbs.set(on),
+        )
+        .shortcut("F4"),
+    );
     view.push(MenuItem::submenu("UI Scale", scales));
     view.push(item("redraw"));
 
@@ -1189,26 +1497,60 @@ fn menus(shell: &Handle) -> Vec<MenuItem> {
             "File",
             items(&["open", "save", "save-as", "close", "", "quit"]),
         ),
-        MenuItem::submenu("Edit", items(&["add-text", "add-image", "find"])),
+        MenuItem::submenu(
+            "Edit",
+            items(&[
+                "undo",
+                "redo",
+                "",
+                "add-text",
+                "add-image",
+                "comment",
+                "delete-mark",
+                "",
+                "edit-tools",
+                "find",
+            ]),
+        ),
+        MenuItem::submenu(
+            "Page",
+            items(&[
+                "rotate-page-right",
+                "rotate-page-left",
+                "",
+                "insert-blank",
+                "duplicate-page",
+                "insert-file",
+                "",
+                "move-page-up",
+                "move-page-down",
+                "",
+                "delete-page",
+                "extract-page",
+            ]),
+        ),
         MenuItem::submenu("View", view),
         MenuItem::submenu("Go", items(&["previous", "next", "first", "last", "go-to"])),
         MenuItem::submenu("Help", help),
     ]
 }
 
+/// A quiet toolbar button with a tooltip.
+fn tool_button(shell: &Handle, label: &str, tip: &str, act: Act) -> El {
+    let weak = Rc::downgrade(shell);
+    let el = w::button(&shell.ui, label.to_owned(), move || {
+        if let Some(shell) = weak.upgrade() {
+            act(&shell);
+        }
+    })
+    .variant("quiet");
+    w::tooltip(&el, tip.to_owned());
+    el
+}
+
 fn toolbar(shell: &Handle) -> El {
     let ui = &shell.ui;
-    let button = |label: &str, tip: &str, act: Act| {
-        let weak = Rc::downgrade(shell);
-        let el = w::button(ui, label.to_owned(), move || {
-            if let Some(shell) = weak.upgrade() {
-                act(&shell);
-            }
-        })
-        .variant("quiet");
-        w::tooltip(&el, tip.to_owned());
-        el
-    };
+    let button = |label: &str, tip: &str, act: Act| tool_button(shell, label, tip, act);
     let zoom = shell.clone();
     let book_button = w::toggle_button(ui, "Book", shell.book);
     w::tooltip(&book_button, "Book mode — two pages side by side (Ctrl+B)");
@@ -1260,6 +1602,80 @@ fn toolbar(shell: &Handle) -> El {
         ))
         .child(button("Find", "Find (Ctrl+F)", |s| s.find()))
         .child(reader_button)
+        .child(w::divider(ui, true))
+        .child({
+            let edit = w::toggle_button(ui, "Edit", shell.editing);
+            w::tooltip(&edit, "Edit tools: highlight, draw, notes, text, shapes (Ctrl+E)");
+            edit
+        })
+        .child({
+            let pages = w::toggle_button(ui, "Pages", shell.thumbs);
+            w::tooltip(&pages, "Page thumbnails (F4)");
+            pages
+        })
+}
+
+/// The editing tools, their color and size, and what acts on the selected mark.
+fn tools_bar(shell: &Handle) -> El {
+    let ui = &shell.ui;
+    let button = |label: &str, tip: &str, act: Act| tool_button(shell, label, tip, act);
+    let names: Vec<&str> = TOOLS.iter().map(|t| t.0).collect();
+    let tools = w::segmented(ui, "Tool", &names, shell.tool);
+    let swatches = Signal::new(
+        COLORS
+            .iter()
+            .map(|(name, [r, g, b])| Swatch::new(Color::rgba8(*r, *g, *b, 255), *name))
+            .collect(),
+    );
+    let colors = remedy_ui::extra::color_swatch_grid(
+        ui,
+        "Color",
+        swatches,
+        shell.color,
+        SwatchOptions::default().columns(COLORS.len()).size(20.0),
+    );
+    let sizes: Vec<&str> = SIZES.iter().map(|s| s.0).collect();
+    let sizes = w::segmented(ui, "Size", &sizes, shell.size);
+    let (tool, style) = (Rc::downgrade(shell), Rc::downgrade(shell));
+    let (chosen, color, size) = (shell.tool, shell.color, shell.size);
+    // The first run only reads: the bar is built again when shown, and that changes nothing.
+    let first = Cell::new(true);
+    let first_style = Cell::new(true);
+    w::wrap(ui)
+        .gap(remedy_ui::view::Space::S1)
+        .padding(remedy_ui::view::Space::S1)
+        .align(Align::Center)
+        .child(tools)
+        .child(w::divider(ui, true))
+        .child(colors)
+        .child(sizes)
+        .child(w::divider(ui, true))
+        .child(button("Image…", "Place a picture (Ctrl+Shift+P)", |s| s.add_image()))
+        .child(button("Comment", "Comment on the selected mark (Enter)", |s| {
+            s.comment_selected()
+        }))
+        .child(button("Delete", "Delete the selected mark (Delete)", |s| {
+            s.delete_selected()
+        }))
+        .child(button("Undo", "Undo (Ctrl+Z)", |s| s.undo()))
+        .child(button("Redo", "Redo (Ctrl+Y)", |s| s.redo()))
+        .bind(move || {
+            chosen.get();
+            if !first.replace(false)
+                && let Some(shell) = tool.upgrade()
+            {
+                shell.chose_tool();
+            }
+        })
+        .bind(move || {
+            color.get();
+            size.get();
+            if !first_style.replace(false)
+                && let Some(shell) = style.upgrade()
+            {
+                shell.chose_style();
+            }
+        })
 }
 
 fn find_bar(shell: &Handle) -> El {
@@ -1450,6 +1866,7 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
         update: Signal::new(UpdateState::Idle),
         auto_update: Signal::new(prefs.auto_update),
         update_failures: Cell::new(0),
+        update_asked: Cell::new(false),
         release: RefCell::new(None),
         downloaded: RefCell::new(None),
         loading: Signal::new(false),
@@ -1457,6 +1874,16 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
         recovering: Cell::new(false),
         update_checking: Cell::new(false),
         update_check_visible: Cell::new(false),
+        revision: Cell::new(0),
+        saved: RefCell::new((0, Vec::new())),
+        recovered: Cell::new(false),
+        shown: Cell::new(0),
+        tool: Signal::new(0),
+        tool_colors: RefCell::new(TOOLS.map(|t| t.2)),
+        color: Signal::new(Some(TOOLS[0].2)),
+        size: Signal::new(1),
+        editing: Signal::new(prefs.tools),
+        thumbs: Signal::new(prefs.thumbs),
         stage: RefCell::new(None),
         find_field: RefCell::new(None),
     });
@@ -1485,6 +1912,11 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
                 .upgrade()
                 .map_or_else(|| w::row(&ui), |s| update::banner(&s, &ui))
         }
+    });
+    let editing = shell.editing;
+    let edit_tools = remedy_ui::view::show(ui, move || chrome() && editing.get(), {
+        let (ui, shell) = (ui.clone(), Rc::downgrade(&shell));
+        move || shell.upgrade().map_or_else(|| w::row(&ui), |s| tools_bar(&s))
     });
     let finder = shell.clone();
     let finding = shell.finding;
@@ -1528,6 +1960,7 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
         .fill_width()
         .child(menu)
         .child(tools)
+        .child(edit_tools)
         .child(banner)
         .child(find)
         .child(stage)
@@ -1537,6 +1970,27 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
     let applied = Cell::new((shell.book.get_untracked().unwrap_or(false), false));
     let book = shell.book;
     let (dirty, busy, loading) = (shell.dirty, shell.busy, shell.loading);
+    // Unsaved follows the annotations, whatever changed them (a tool, undo, a dialog).
+    let (watch, changed) = (Rc::downgrade(&shell), shell.changed);
+    let root = root.bind(move || {
+        changed.get();
+        let Some(shell) = watch.upgrade() else { return };
+        if let Some(view) = shell.view() {
+            let _ = view.annotations().get();
+        }
+        shell.refresh_dirty();
+    });
+    // The bars are remembered however they were turned on; hiding the tools puts them down.
+    let (bars, editing, thumbs) = (Rc::downgrade(&shell), shell.editing, shell.thumbs);
+    let root = root.bind(move || {
+        let (on, _) = (editing.get(), thumbs.get());
+        let Some(shell) = bars.upgrade() else { return };
+        shell.save_prefs();
+        if !on && shell.tool.get_untracked().unwrap_or(0) != 0 {
+            shell.tool.set(0);
+            shell.chose_tool();
+        }
+    });
     let waiting = Rc::downgrade(&shell);
     let root = root.bind(move || {
         if !dirty.get() && !busy.get() && !loading.get() {
