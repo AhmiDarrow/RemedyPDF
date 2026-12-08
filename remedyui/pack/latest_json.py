@@ -2,12 +2,13 @@
 One list serves both updaters: RemedyPDF 1.x reads the Windows url and sha256, and 2.x
 reads its platform's url, signature, sha256 and size.
 
-  python pack/latest_json.py        (from remedyui/; after all three packages are built)
+  python pack/latest_json.py "<one line about the release>"
+                                    (from remedyui/; after all three packages are built)
 
 The Linux program is built in WSL without the update key, so it is signed here
 (needs minisign and REMEDY_UPDATE_KEY).
 """
-import base64, datetime, hashlib, json, os, pathlib, shutil, subprocess
+import base64, datetime, hashlib, json, os, pathlib, shutil, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIST, LINUX = ROOT / "target" / "remedy" / "dist", ROOT / "target" / "remedy" / "dist-linux"
@@ -43,7 +44,7 @@ def main():
     page = f"{REPO}/releases/tag/v{version}"
     feed = {
         "version": version, "tag_name": f"v{version}", "name": f"RemedyPDF v{version}",
-        "notes": f"RemedyPDF {version}: rebuilt as a native app for Windows, Linux and Android.",
+        "notes": sys.argv[1] if len(sys.argv) > 1 else f"RemedyPDF {version}",
         "url": page, "html_url": page,
         "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "platforms": {"windows-x86_64": windows, "linux-x86_64": entry(program),
