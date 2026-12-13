@@ -574,3 +574,61 @@ fn canceling_recovery_does_not_change_another_document() {
     assert!(!d.shell.has_changes());
     assert!(note.is_file());
 }
+
+#[test]
+fn a_document_opens_where_it_was_left() {
+    let folder = tempfile::tempdir().unwrap();
+    let data = folder.path().join("data");
+    let path = folder.path().join("Novel.pdf");
+    std::fs::write(&path, pdf()).unwrap();
+    {
+        let mut d = Driver::with_data(&data);
+        d.open(&path, 3);
+        d.ctrl(Key::End);
+        assert!(d.status().contains("Page 3/3"), "{}", d.status());
+        d.ctrl(Key::char('w'));
+        assert!(d.status().starts_with("Ready"), "{}", d.status());
+        d.open(&path, 3);
+        assert!(d.status().contains("Page 3/3"), "{}", d.status());
+        // Back to the start: nothing is kept for it.
+        d.ctrl(Key::Home);
+        d.ctrl(Key::char('w'));
+        d.open(&path, 3);
+        assert!(d.status().contains("Page 1/3"), "{}", d.status());
+        d.key(Key::ArrowRight);
+        d.ctrl(Key::char('w'));
+    }
+    // And the next time the app starts.
+    let mut d = Driver::with_data(&data);
+    d.open(&path, 3);
+    assert!(d.status().contains("Page 2/3"), "{}", d.status());
+}
+
+#[test]
+fn a_document_dropped_on_the_window_opens() {
+    use remedy_ui::core::Point;
+    use remedy_ui::host::{DragData, DragEvent, HostEvent};
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Dropped.pdf");
+    std::fs::write(&path, pdf()).unwrap();
+    let notes = folder.path().join("notes.zip");
+    std::fs::write(&notes, b"not a document").unwrap();
+    let mut d = Driver::new();
+    let id = d.app.host().window_ids()[0];
+    let at = Some(Point::new(500.0, 400.0));
+    // What the app does not open is refused.
+    let data = DragData::files(vec![notes.clone()]);
+    d.app.host().send(HostEvent::Drag(id, DragEvent::Enter { position: at, data: data.clone() }));
+    d.app.frames(2);
+    assert_eq!(d.app.host().drop_effect(id), remedy_ui::host::DropEffect::None);
+    d.app.host().send(HostEvent::Drag(id, DragEvent::Leave));
+    d.app.frames(2);
+    let data = DragData::files(vec![notes, path.clone()]);
+    d.app.host().send(HostEvent::Drag(id, DragEvent::Enter { position: at, data: data.clone() }));
+    d.app.frames(2);
+    assert_eq!(d.app.host().drop_effect(id), remedy_ui::host::DropEffect::Copy);
+    d.app.host().send(HostEvent::Drag(id, DragEvent::Drop { position: at, data }));
+    d.wait("the dropped document opens", |d| {
+        d.status().starts_with("Dropped.pdf") && d.status().contains("/3  |")
+    });
+}

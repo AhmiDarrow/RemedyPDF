@@ -36,6 +36,7 @@ Most of us keep several programs around just to open documents: one for PDFs, an
 | **Formats** | PDF, EPUB, XPS/OXPS, CBZ, CBR, FB2, HTML, TXT, SVG, DOCX, MOBI, and PNG, JPG, BMP, GIF, TIFF and WEBP images |
 | **Reading** | Book mode (two pages side by side), reader mode, fit width / page / height, view rotation, full screen |
 | **Thumbnails** | A page rail to jump around (**Pages**, or F4) |
+| **Pick up where you left off** | A document opens at the page you last read; drop a document on the window to open it |
 | **Comfort** | Nine themes, page filters (invert, sepia and more), brightness and contrast |
 | **Zoom** | 15% steps, or 1% for fine control |
 | **Find** | Search the text of a document; copy text from the page |
