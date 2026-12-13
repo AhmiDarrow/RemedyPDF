@@ -209,7 +209,7 @@ pub fn about(shell: &Handle) {
     closing(shell, "About", row.child(words));
 }
 
-const SHORTCUTS: [(&str, &[&str]); 4] = [
+const SHORTCUTS: [(&str, &[&str]); 5] = [
     (
         "Navigation",
         &[
@@ -258,11 +258,19 @@ const SHORTCUTS: [(&str, &[&str]); 4] = [
             "Ctrl+Shift+P — place a picture",
             "Ctrl+E — edit tools: highlight, underline, strike, draw, notes, text, shapes",
             "Select text, then a mark tool — marks the selected text",
-            "Ctrl+Z / Ctrl+Y — undo / redo",
+            "Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) — undo / redo",
             "Delete — delete the selected mark; Enter — its comment or text",
             "Arrows — nudge the selected mark (Shift: 10 points)",
             "Esc — back to the Select tool",
             "Ctrl+O / Ctrl+S — open / save",
+        ],
+    ),
+    (
+        "Pages",
+        &[
+            "Ctrl+Alt+R / Ctrl+Alt+Shift+R — turn the page right / left (saved in the file)",
+            "Ctrl+Alt+PgUp / Ctrl+Alt+PgDn — move the page up / down",
+            "Page menu — insert, duplicate, delete or extract a page",
         ],
     ),
 ];

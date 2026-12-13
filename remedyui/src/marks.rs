@@ -548,14 +548,36 @@ pub(crate) fn place_image<'a>(
     Ok(())
 }
 
-/// Reads a picture file for placing on a page.
+/// A placed picture is kept at most this many pixels on its longer side: sharp on a whole
+/// page, without holding (and saving) every pixel of a camera photo.
+const MOST_PIXELS: u32 = 2400;
+
+/// Reads a picture file for placing on a page, upright as its EXIF orientation says (as
+/// phone photos need). The format is read from the file, not its name.
 pub fn picture(path: &Path) -> Result<image::DynamicImage, Error> {
-    image::open(path).map_err(other)
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::open(path)
+        .map_err(other)?
+        .with_guessed_format()
+        .map_err(other)?
+        .into_decoder()
+        .map_err(other)?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut picture = image::DynamicImage::from_decoder(decoder).map_err(other)?;
+    picture.apply_orientation(orientation);
+    Ok(picture)
 }
 
-/// Reads a picture file as the view draws it: premultiplied RGBA.
+/// Reads a picture file as the view draws it: premultiplied RGBA, upright, and no larger
+/// than `MOST_PIXELS` on its longer side.
 pub fn picture_pixels(path: &Path) -> Result<remedy_ui::paint::Image, Error> {
-    let picture = picture(path)?.into_rgba8();
+    let mut picture = picture(path)?;
+    if picture.width().max(picture.height()) > MOST_PIXELS {
+        picture = picture.resize(MOST_PIXELS, MOST_PIXELS, image::imageops::FilterType::Triangle);
+    }
+    let picture = picture.into_rgba8();
     let (width, height) = picture.dimensions();
     let mut pixels = picture.into_raw();
     for px in pixels.as_chunks_mut::<4>().0 {

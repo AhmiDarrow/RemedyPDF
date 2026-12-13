@@ -72,6 +72,9 @@ const COLORS: [(&str, [u8; 3]); 6] = [
 /// Line width and text size, points.
 const SIZES: [(&str, f32, f32); 3] = [("Small", 1.0, 9.0), ("Medium", 2.0, 12.0), ("Large", 4.0, 18.0)];
 
+/// Said when a save, a picture or a page is still being worked on.
+const STILL_WORKING: &str = "Still working on the last change: try again in a moment";
+
 fn tool_index(tool: Tool) -> usize {
     TOOLS.iter().position(|t| t.1 == tool).unwrap_or(0)
 }
@@ -302,7 +305,9 @@ impl Shell {
     }
 
     pub fn open_path(self: &Rc<Self>, path: PathBuf) {
-        if !self.busy.get_untracked().unwrap_or(false) {
+        if self.busy.get_untracked().unwrap_or(false) {
+            self.say(STILL_WORKING);
+        } else {
             self.begin_load(path, None);
         }
     }
@@ -357,7 +362,8 @@ impl Shell {
                     }
                     Err(e) => {
                         let why = match e {
-                            Error::Password => "a password is required".to_owned(),
+                            // Only after the password was asked for and not accepted.
+                            Error::Password => "the password is not right".to_owned(),
                             Error::Empty => "the document has no pages".to_owned(),
                             Error::Other(why) => why,
                         };
@@ -503,6 +509,7 @@ impl Shell {
 
     pub fn close_document(self: &Rc<Self>) {
         if self.busy.get_untracked().unwrap_or(false) {
+            self.say(STILL_WORKING);
             return;
         }
         if self.current().is_none() {
@@ -590,6 +597,7 @@ impl Shell {
             || (self.loading.get_untracked().unwrap_or(false)
                 && matches!(*open.document, Document::Fixed(_)))
         {
+            self.say(STILL_WORKING);
             return;
         }
         let marks = open
@@ -702,8 +710,10 @@ impl Shell {
                 let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
                 let (width, height) = (longest * size * 0.6 + 8.0, lines * size * 1.3 + 6.0);
                 let paper = open.document.pages().page_size(page);
-                // Kept on the page where it can be.
+                // Kept on the page where it can be: a box added near the bottom or the
+                // right edge moves up or left rather than hanging off the page.
                 let x = x.min(paper.width - width).max(0.0);
+                let y = y.min(paper.height - height).max(0.0);
                 let rect = Rect::new(x, y, x + width, y + height);
                 let color = color_of(shell.tool_colors.borrow()[tool_index(Tool::FreeText)]);
                 let kind = AnnotationKind::FreeText { rect, text, size };
@@ -1739,6 +1749,7 @@ fn find_bar(shell: &Handle) -> El {
                 match (found.query.is_empty(), found.matches, found.done) {
                     (true, ..) => String::new(),
                     (_, 0, false) => "Searching…".into(),
+                    (_, 0, true) => "No matches".into(),
                     (_, 1, true) => "1 match".into(),
                     (_, n, _) => match found.current {
                         Some(at) => format!("{} of {n}", at + 1),
