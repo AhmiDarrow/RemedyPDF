@@ -10,7 +10,7 @@ use crate::document::Document;
 use crate::pdf::{self, Error};
 use remedy_ui::core::{Color, Rect};
 use remedy_ui::extra::{Swatch, SwatchOptions};
-use remedy_ui::host::FileDialog;
+use remedy_ui::host::{DropEffect, FileDialog};
 use remedy_ui::input::{Buttons, Chord, Key, Modifiers, Platform, PointerPhase};
 use remedy_ui::layout::Align;
 use remedy_ui::nav::Commands;
@@ -72,6 +72,9 @@ const COLORS: [(&str, [u8; 3]); 6] = [
 /// Line width and text size, points.
 const SIZES: [(&str, f32, f32); 3] = [("Small", 1.0, 9.0), ("Medium", 2.0, 12.0), ("Large", 4.0, 18.0)];
 
+/// Said when a save, a picture or a page is still being worked on.
+const STILL_WORKING: &str = "Still working on the last change: try again in a moment";
+
 fn tool_index(tool: Tool) -> usize {
     TOOLS.iter().position(|t| t.1 == tool).unwrap_or(0)
 }
@@ -126,6 +129,25 @@ impl Default for Prefs {
 
 fn prefs_key() -> Persist {
     Persist::new("prefs")
+}
+
+/// How many documents keep the page they were left at.
+const PLACES_KEPT: usize = 200;
+
+/// The page each recently read document was left at, the latest last. Documents left on
+/// their first page are not kept.
+#[derive(Serialize, Deserialize, Default)]
+struct Places {
+    left_at: Vec<(PathBuf, usize)>,
+}
+
+fn places_key() -> Persist {
+    Persist::new("places")
+}
+
+/// A document's path as the places list keys it: the same file, however it was reached.
+fn place_of(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The open document.
@@ -256,6 +278,43 @@ impl Shell {
         }
     }
 
+    /// Writes down the page the open document is at, for the next time it opens.
+    fn remember_place(&self) {
+        let (Some(open), Some(store)) = (self.current(), self.app.persist_store()) else {
+            return;
+        };
+        // A recovery copy is not the person's file.
+        if self.recovered.get() {
+            return;
+        }
+        let page = open.view.current_page().get_untracked().unwrap_or(0);
+        let key = place_of(&open.path);
+        let mut places: Places = store.load(&places_key()).ok().flatten().unwrap_or_default();
+        let known = places.left_at.iter().position(|(p, _)| *p == key);
+        if known.is_none() && page == 0 {
+            return;
+        }
+        if let Some(at) = known {
+            places.left_at.remove(at);
+        }
+        if page > 0 {
+            places.left_at.push((key, page));
+        }
+        let extra = places.left_at.len().saturating_sub(PLACES_KEPT);
+        places.left_at.drain(..extra);
+        // Forgotten if it cannot be written: the document opens on its first page.
+        let _ = store.save(&places_key(), &places);
+    }
+
+    /// The page `path` was left at, if it was left past its first.
+    fn place(&self, path: &Path) -> Option<usize> {
+        let store = self.app.persist_store()?;
+        let places: Places = store.load(&places_key()).ok().flatten()?;
+        let key = place_of(path);
+        let found = places.left_at.iter().rev().find(|(p, _)| *p == key);
+        found.map(|(_, page)| *page)
+    }
+
     // ---- Opening and closing ----
 
     /// Runs `then` now, or after the person has saved or discarded unsaved changes.
@@ -302,7 +361,9 @@ impl Shell {
     }
 
     pub fn open_path(self: &Rc<Self>, path: PathBuf) {
-        if !self.busy.get_untracked().unwrap_or(false) {
+        if self.busy.get_untracked().unwrap_or(false) {
+            self.say(STILL_WORKING);
+        } else {
             self.begin_load(path, None);
         }
     }
@@ -357,7 +418,8 @@ impl Shell {
                     }
                     Err(e) => {
                         let why = match e {
-                            Error::Password => "a password is required".to_owned(),
+                            // Only after the password was asked for and not accepted.
+                            Error::Password => "the password is not right".to_owned(),
                             Error::Empty => "the document has no pages".to_owned(),
                             Error::Other(why) => why,
                         };
@@ -377,6 +439,7 @@ impl Shell {
     )]
     fn show(self: &Rc<Self>, document: Rc<Document>, request: &OpenRequest) {
         let path = &request.path;
+        self.remember_place();
         let view = PageView::new(document.pages());
         view.set_page_mode(PageMode::Paged);
         view.set_zoom_range(ZOOM_RANGE.0, ZOOM_RANGE.1);
@@ -470,8 +533,14 @@ impl Shell {
                 .after(std::time::Duration::ZERO, move || pages.focus());
         }
         let unsaved = request.resume.as_ref().is_some_and(|note| note.unsaved);
+        let last = view.page_count().saturating_sub(1);
+        // Where it was left: by a note (an update, a recovery, a save as PDF), or last read.
+        let mut back_at = None;
         if let Some(note) = &request.resume {
-            view.go_to_page(note.page.min(view.page_count().saturating_sub(1)));
+            view.go_to_page(note.page.min(last));
+        } else if let Some(page) = self.place(path).filter(|p| (1..=last).contains(p)) {
+            view.go_to_page(page);
+            back_at = Some(page);
         }
         *self.open.borrow_mut() = Some(Open {
             document,
@@ -485,6 +554,8 @@ impl Shell {
                 recovery::forget(&data);
             }
             self.say("Your unsaved changes were recovered. Save to keep them.");
+        } else if let Some(page) = back_at {
+            self.say(format!("Back at page {}, where you left off", page + 1));
         }
         self.shown.set(self.shown.get() + 1);
         self.revision.set(0);
@@ -503,6 +574,7 @@ impl Shell {
 
     pub fn close_document(self: &Rc<Self>) {
         if self.busy.get_untracked().unwrap_or(false) {
+            self.say(STILL_WORKING);
             return;
         }
         if self.current().is_none() {
@@ -511,6 +583,7 @@ impl Shell {
         }
         self.keeping_changes("Save before closing the document?", |shell| {
             shell.cancel_load();
+            shell.remember_place();
             *shell.open.borrow_mut() = None;
             shell.shown.set(shell.shown.get() + 1);
             shell.dirty.set(false);
@@ -590,6 +663,7 @@ impl Shell {
             || (self.loading.get_untracked().unwrap_or(false)
                 && matches!(*open.document, Document::Fixed(_)))
         {
+            self.say(STILL_WORKING);
             return;
         }
         let marks = open
@@ -702,8 +776,10 @@ impl Shell {
                 let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
                 let (width, height) = (longest * size * 0.6 + 8.0, lines * size * 1.3 + 6.0);
                 let paper = open.document.pages().page_size(page);
-                // Kept on the page where it can be.
+                // Kept on the page where it can be: a box added near the bottom or the
+                // right edge moves up or left rather than hanging off the page.
                 let x = x.min(paper.width - width).max(0.0);
+                let y = y.min(paper.height - height).max(0.0);
                 let rect = Rect::new(x, y, x + width, y + height);
                 let color = color_of(shell.tool_colors.borrow()[tool_index(Tool::FreeText)]);
                 let kind = AnnotationKind::FreeText { rect, text, size };
@@ -1739,6 +1815,7 @@ fn find_bar(shell: &Handle) -> El {
                 match (found.query.is_empty(), found.matches, found.done) {
                     (true, ..) => String::new(),
                     (_, 0, false) => "Searching…".into(),
+                    (_, 0, true) => "No matches".into(),
                     (_, 1, true) => "1 match".into(),
                     (_, n, _) => match found.current {
                         Some(at) => format!("{} of {n}", at + 1),
@@ -1804,17 +1881,12 @@ fn navigator(shell: &Handle) -> El {
 }
 
 fn empty(ui: &Ui) -> El {
-    let how = if cfg!(target_os = "android") {
-        "Hold"
+    let hint = if cfg!(target_os = "android") {
+        "Hold a page to add text"
     } else {
-        "Double-click"
+        "Or drop a document here. Double-click a page to add text."
     };
-    w::empty_state(
-        ui,
-        "Open a PDF, EPUB, DOCX or image to begin",
-        format!("{how} a page to add text"),
-    )
-    .grow(1.0)
+    w::empty_state(ui, "Open a PDF, EPUB, DOCX or image to begin", hint).grow(1.0)
 }
 
 fn footer(shell: &Handle) -> El {
@@ -1955,9 +2027,30 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
     });
 
     let title = shell.clone();
+    // A document dropped on the window opens, as if picked in Open.
+    let (accepts, drops) = (Rc::downgrade(&shell), Rc::downgrade(&shell));
+    let dropped = |drag: &remedy_ui::view::Drag| -> Option<PathBuf> {
+        drag.data.files.iter().find(|p| opens(p) && p.is_file()).cloned()
+    };
     let root = w::column(ui)
         .grow(1.0)
         .fill_width()
+        .on_drop(
+            move |drag, _| {
+                let idle = |s: Handle| !s.busy.get_untracked().unwrap_or(false);
+                let open = accepts.upgrade().is_some_and(idle);
+                if open && !drag.from_this_app() && dropped(drag).is_some() {
+                    DropEffect::Copy
+                } else {
+                    DropEffect::None
+                }
+            },
+            move |drag, _, _| {
+                if let (Some(shell), Some(path)) = (drops.upgrade(), dropped(drag)) {
+                    shell.open_path(path);
+                }
+            },
+        )
         .child(menu)
         .child(tools)
         .child(edit_tools)
@@ -2031,6 +2124,7 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
         let Some(shell) = weak.upgrade() else {
             return true;
         };
+        shell.remember_place();
         if !shell.has_changes() {
             return true;
         }
@@ -2073,6 +2167,7 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
         let weak = Rc::downgrade(&shell);
         app.on_leaving(move || {
             if let Some(shell) = weak.upgrade() {
+                shell.remember_place();
                 recovery::note(&shell, None);
             }
         });
