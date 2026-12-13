@@ -575,7 +575,8 @@ pub fn picture(path: &Path) -> Result<image::DynamicImage, Error> {
 pub fn picture_pixels(path: &Path) -> Result<remedy_ui::paint::Image, Error> {
     let mut picture = picture(path)?;
     if picture.width().max(picture.height()) > MOST_PIXELS {
-        picture = picture.resize(MOST_PIXELS, MOST_PIXELS, image::imageops::FilterType::Triangle);
+        let filter = image::imageops::FilterType::Triangle;
+        picture = picture.resize(MOST_PIXELS, MOST_PIXELS, filter);
     }
     let picture = picture.into_rgba8();
     let (width, height) = picture.dimensions();
@@ -589,4 +590,43 @@ pub fn picture_pixels(path: &Path) -> Result<remedy_ui::paint::Image, Error> {
         }
     }
     Ok(remedy_ui::paint::Image::new(width, height, pixels.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A JPEG `width` x `height` that says it is to be turned a quarter clockwise.
+    fn turned_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        image::DynamicImage::new_rgb8(width, height)
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        // EXIF with one entry: Orientation (274), SHORT, 6 (a quarter clockwise).
+        let mut tiff = b"MM\0*\0\0\0\x08\0\x01".to_vec();
+        tiff.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]);
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(&tiff);
+        let mut out = jpeg[..2].to_vec();
+        out.extend_from_slice(&[0xff, 0xe1]);
+        out.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn pictures_are_placed_upright_and_not_too_large() {
+        let folder = tempfile::tempdir().unwrap();
+        // Named as a PNG: the file's own bytes say what it is.
+        let photo = folder.path().join("photo.png");
+        std::fs::write(&photo, turned_jpeg(40, 20)).unwrap();
+        let placed = picture_pixels(&photo).unwrap();
+        assert_eq!((placed.width, placed.height), (20, 40));
+
+        let big = folder.path().join("big.png");
+        image::DynamicImage::new_rgba8(4800, 1200).save(&big).unwrap();
+        let placed = picture_pixels(&big).unwrap();
+        assert_eq!((placed.width, placed.height), (MOST_PIXELS, MOST_PIXELS / 4));
+    }
 }

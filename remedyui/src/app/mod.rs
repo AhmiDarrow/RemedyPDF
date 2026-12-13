@@ -308,9 +308,11 @@ impl Shell {
 
     /// The page `path` was left at, if it was left past its first.
     fn place(&self, path: &Path) -> Option<usize> {
-        let places: Places = self.app.persist_store()?.load(&places_key()).ok().flatten()?;
+        let store = self.app.persist_store()?;
+        let places: Places = store.load(&places_key()).ok().flatten()?;
         let key = place_of(path);
-        places.left_at.iter().rev().find(|(p, _)| *p == key).map(|(_, page)| *page)
+        let found = places.left_at.iter().rev().find(|(p, _)| *p == key);
+        found.map(|(_, page)| *page)
     }
 
     // ---- Opening and closing ----
@@ -1884,8 +1886,7 @@ fn empty(ui: &Ui) -> El {
     } else {
         "Or drop a document here. Double-click a page to add text."
     };
-    w::empty_state(ui, "Open a PDF, EPUB, DOCX or image to begin", hint)
-    .grow(1.0)
+    w::empty_state(ui, "Open a PDF, EPUB, DOCX or image to begin", hint).grow(1.0)
 }
 
 fn footer(shell: &Handle) -> El {
@@ -2036,7 +2037,8 @@ pub fn build(app: &App, ui: &Ui, window: &Window, first: Option<PathBuf>) -> Han
         .fill_width()
         .on_drop(
             move |drag, _| {
-                let open = accepts.upgrade().is_some_and(|s| !s.busy.get_untracked().unwrap_or(false));
+                let idle = |s: Handle| !s.busy.get_untracked().unwrap_or(false);
+                let open = accepts.upgrade().is_some_and(idle);
                 if open && !drag.from_this_app() && dropped(drag).is_some() {
                     DropEffect::Copy
                 } else {
