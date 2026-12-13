@@ -1,6 +1,6 @@
 [package]
 name = "remedypdf"
-version = "2.1.0"
+version = "2.2.0"
 description = "RemedyPDF on RemedyUI"
 edition = "2024"
 license = "MIT"

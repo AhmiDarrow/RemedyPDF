@@ -2,6 +2,16 @@
 
 All notable changes to RemedyPDF are documented in this file.
 
+## [2.2.0] - 2026-12-13
+
+- **Pick up where you left off.** A document opens at the page you last read.
+- **Drop to open.** Drop a document on the window to open it.
+- Pictures you place stand upright as the camera took them (phone photos came in sideways), and very large photos are kept at a sensible size, so documents stay quick and saved files stay small.
+- A text box added near the bottom of a page stays on the page.
+- After a wrong password, the message says the password is not right.
+- Find says "No matches" when nothing is found, and Save, Close and Open tell you when a change is still being finished instead of doing nothing.
+- Keyboard Shortcuts lists the page commands.
+
 ## [2.1.0] - 2026-12-08
 
 RemedyPDF becomes an editor.
